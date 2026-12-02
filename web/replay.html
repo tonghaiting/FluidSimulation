@@ -118,15 +118,13 @@
       '生成数据后刷新本页即可。</div>';
     return;
   }
-  const M = D.meta, CS = 5, NX = M.nx, NY = M.ny, Q = 32767;
-  const W = NX * CS, H = NY * CS;
-  const previewScale = Math.min(1, 1920 / W, 1080 / H);
+  const M = D.meta, NX = M.nx, NY = M.ny, Q = 32767;
+  /* 逻辑画布固定 1120 宽：换更细的网格只增加细节，不改变字号/粒子尺寸。 */
+  const CS = 1120 / NX, W = 1120, H = NY * CS;
   const el = id => document.getElementById(id);
   const cv = el('cv');
-  cv.width = Math.max(1, Math.round(W * previewScale));
-  cv.height = Math.max(1, Math.round(H * previewScale));
   const ctx = cv.getContext('2d', { alpha: false });
-  ctx.scale(cv.width / W, cv.height / H);
+  ctx.imageSmoothingQuality = 'high';
 
   const PX = x => (x + 0.5) * CS;
   const PY = y => (NY - 1 - y + 0.5) * CS;   // y 轴向上，与右手系一致
@@ -169,9 +167,26 @@
     return SPEED[SPEED.length - 1][1];
   }
   const NB = 12, bucketRGB = [];
+  // 发光粒子头贴图：白色亮核 + 本桶颜色衰减到透明，后面用加色混合叠加。
+  function headSprite(c) {
+    const S = 32, cv2 = document.createElement('canvas');
+    cv2.width = cv2.height = S;
+    const g = cv2.getContext('2d');
+    const rgb = c.map(v => v | 0).join(',');
+    const grad = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    grad.addColorStop(0, 'rgba(255,255,255,0.95)');
+    grad.addColorStop(0.35, 'rgba(' + rgb + ',0.85)');
+    grad.addColorStop(0.7, 'rgba(' + rgb + ',0.26)');
+    grad.addColorStop(1, 'rgba(' + rgb + ',0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, S, S);
+    return cv2;
+  }
+  const bucketSprites = [];
   for (let b = 0; b < NB; b++) {
     const c = speedRGB((b + 0.5) / NB);
     bucketRGB.push('rgb(' + c.map(v => v | 0).join(',') + ')');
+    bucketSprites.push(headSprite(c));
   }
 
   // ------------------------------------------------------ 涡度帧按需着色
@@ -345,15 +360,33 @@
   }
 
   const staticCv = document.createElement('canvas');
-  staticCv.width = cv.width;
-  staticCv.height = cv.height;
   const sctx = staticCv.getContext('2d');
-  sctx.scale(cv.width / W, cv.height / H);
   let bakedFrac = -1, bakedCount = 0;
+
+  /* 后备缓冲按"显示尺寸 × 设备像素比"取 1–2× 超采样：细线、文字和
+     高分屏下更干净，1× 屏上也不会白付 4 倍像素。 */
+  function layout() {
+    const cssW = Math.max(320, stage.clientWidth);
+    const need = cssW * Math.min(2, window.devicePixelRatio || 1) / W;
+    const s = Math.max(1, Math.min(2, need));
+    const nw = Math.round(W * s), nh = Math.round(H * s);
+    if (cv.width === nw && cv.height === nh) return;
+    cv.width = nw; cv.height = nh;
+    ctx.setTransform(nw / W, 0, 0, nh / H, 0, 0);
+    staticCv.width = nw; staticCv.height = nh;
+    sctx.setTransform(nw / W, 0, 0, nh / H, 0, 0);
+    bakedFrac = -1; bakedCount = 0;
+  }
+  let resizeTimer = null;
+  addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { layout(); requestRender(); }, 120);
+  });
 
   function strokeFinished(ctx, s, frac) {
     ctx.strokeStyle = bucketRGB[s.bucket];
     ctx.lineWidth = 1.15;
+    ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     for (const [lo, hi, a] of BANDS) {
       const start = Math.max(frac, lo), end = Math.min(1, hi);
@@ -380,6 +413,7 @@
 
   function drawLiveTrails(ctx, frac, alpha) {
     ctx.lineWidth = 1.15;
+    ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     for (const [lo, hi, a] of BANDS) {
       const start = Math.max(frac, lo), end = Math.min(1, hi);
@@ -406,15 +440,17 @@
   }
 
   function drawHeads(ctx) {
-    ctx.globalAlpha = 0.95;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
     for (let b = 0; b < NB; b++) {
       if (!active[b].size) continue;
-      ctx.fillStyle = bucketRGB[b];
+      const sprite = bucketSprites[b];
       for (const s of active[b]) {
-        ctx.fillRect(s.hx - 1.3, s.hy - 1.3, 2.6, 2.6);
+        const r = 4.2;
+        ctx.drawImage(sprite, s.hx - r, s.hy - r, r * 2, r * 2);
       }
     }
-    ctx.globalAlpha = 1;
+    ctx.restore();
   }
 
   // ----------------------------------------------------------------- 播放
@@ -499,18 +535,17 @@
   trail.oninput = requestRender;
   for (const control of [fieldSel, showTrails, showHeads, showMarks]) control.onchange = requestRender;
   el('png').onclick = () => {
-    let image = cv;
-    if (previewScale < 1) {
-      image = document.createElement('canvas');
-      image.width = W;
-      image.height = H;
-      drawScene(image.getContext('2d', { alpha: false }), false);
-    } else {
-      render();
-    }
+    // 出图固定 2× 逻辑分辨率，不受当前窗口显示倍率影响
+    const oc = document.createElement('canvas');
+    oc.width = W * 2;
+    oc.height = H * 2;
+    const octx = oc.getContext('2d', { alpha: false });
+    octx.imageSmoothingQuality = 'high';
+    octx.setTransform(2, 0, 0, 2, 0, 0);
+    drawScene(octx, false);
     const a = document.createElement('a');
     a.download = '绕流轨迹_Re' + M.re + '_' + M.obstacle.shape + '_tick' + Math.round(Tf) + '.png';
-    a.href = image.toDataURL('image/png');
+    a.href = oc.toDataURL('image/png');
     a.click();
   };
   addEventListener('keydown', e => {
@@ -545,6 +580,7 @@
       'rgb(' + speedRGB(i / 11).map(v => v | 0).join(',') + ') ' + Math.round(i / 11 * 100) + '%').join(',') + ')';
   el('slabel').textContent = '0 → ' + f2(SPEED_MAX, 2) + ' u∞，更慢偏紫红、更快偏白';
 
+  layout();
   requestRender();
 })();
 </script>

@@ -272,9 +272,28 @@
     var c2 = speedRGB((b0 + 0.5) / NB);
     bucketRGB.push('rgb(' + (c2[0] | 0) + ',' + (c2[1] | 0) + ',' + (c2[2] | 0) + ')');
   }
+  // 发光粒子头：白色亮核 + 桶色衰减到透明，绘制时用加色混合。
+  function headSprite(c) {
+    var S = 32, c3 = document.createElement('canvas');
+    c3.width = c3.height = S;
+    var g = c3.getContext('2d');
+    var rgb = (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0);
+    var grad = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    grad.addColorStop(0, 'rgba(255,255,255,0.95)');
+    grad.addColorStop(0.35, 'rgba(' + rgb + ',0.85)');
+    grad.addColorStop(0.7, 'rgba(' + rgb + ',0.26)');
+    grad.addColorStop(1, 'rgba(' + rgb + ',0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, S, S);
+    return c3;
+  }
+  var bucketSprites = [];
+  for (var b1 = 0; b1 < NB; b1++) bucketSprites.push(headSprite(speedRGB((b1 + 0.5) / NB)));
 
   // ------------------------------------------------------------------ 状态
   var NX = 0, NY = 0, CS = 5, W = 0, H = 0;
+  /* 画布逻辑坐标固定 1120 宽；RS 按屏幕像素比放大后备缓冲，高分屏/截图更清晰。 */
+  var RS = Math.min(2, window.devicePixelRatio || 1);
   var f = null, tr = null, off = null, octx = null, fimg = null;
   var probe = [], steps = 0, emaMs = 0, fps = 0, wScale = 0.08, peakU = 0;
   var workerPool = null, pending = null, manualStep = false, revision = 0, workerProblem = '';
@@ -349,7 +368,8 @@
     NX = g.nx; NY = g.ny;
     CS = Math.max(2, Math.round(1120 / NX));
     W = NX * CS; H = NY * CS;
-    cv.width = W; cv.height = H;
+    cv.width = Math.round(W * RS);
+    cv.height = Math.round(H * RS);
     if (!P.iters) P.iters = g.iters;
     f = new FS.Fluid({ nx: NX, ny: NY, dt: P.dt, uInf: P.uInf, iters: P.iters, vcg: P.vcg,
                        D: charD(), re: P.re, shapes: cs(), extra: modelCells(NX, NY) });
@@ -393,7 +413,7 @@
   /* collocated 网格 + 压力投影会留下奇偶棋盘模态，逐格画 ω 是一层锯齿。
      Python 导出时 block_mean 降采样 4× 顺手平滑掉了，这里必须显式滤。
      用二项式 5 点核 [1,4,6,4,1]/16 可分离卷积：它在 Nyquist 频率上响应恰好为 0，
-     一横一竖就把棋盘模态彻底消掉，比 3×3 均值干净得多。 */
+     一横一竖就把棋盘模态彻底消掉；再做一遍让尾流看起来更干净。 */
   function blurW(w) {
     var n = NX * NY;
     if (!smA || smA.length !== n) { smA = new Float32Array(n); smB = new Float32Array(n); }
@@ -435,7 +455,7 @@
         d[p] = SLUT[q * 3]; d[p + 1] = SLUT[q * 3 + 1]; d[p + 2] = SLUT[q * 3 + 2]; d[p + 3] = 255;
       }
     } else {
-      var w = blurW(f.vorticity()), iw = 1 / Math.max(1e-6, wScale);
+      var w = blurW(blurW(f.vorticity())), iw = 1 / Math.max(1e-6, wScale);
       for (k = 0, p = 0; k < n; k++, p += 4) {
         if (f.solid[k]) { d[p] = 9; d[p + 1] = 12; d[p + 2] = 22; d[p + 3] = 255; continue; }
         var v = w[k] * iw;
@@ -504,7 +524,7 @@
       buck[Math.min(NB - 1, (tr.spd[k] / (1.6 * f.uInf) * NB) | 0)].push(k);
     var paths = [];
     for (k = 0; k < tr.n; k++) paths.push(tr.path(k));
-    ctx.lineWidth = 1.1; ctx.lineJoin = 'round';
+    ctx.lineWidth = 1.1; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     for (var bi = 0; bi < BANDS.length; bi++) {
       var lo = BANDS[bi][0], hi = BANDS[bi][1];
       var start = Math.max(frac, lo), end = Math.min(1, hi);
@@ -535,17 +555,18 @@
     for (k = 0; k < NB; k++) buck.push([]);
     for (k = 0; k < tr.n; k++)
       buck[Math.min(NB - 1, (tr.spd[k] / (1.6 * f.uInf) * NB) | 0)].push(k);
-    ctx.globalAlpha = 0.95;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
     for (var bk = 0; bk < NB; bk++) {
-      ctx.fillStyle = bucketRGB[bk];
+      var sprite = bucketSprites[bk];
       for (var m = 0; m < buck[bk].length; m++) {
         var p = tr.path(buck[bk][m]);
         if (p.len < 1) continue;
-        var o = (p.len - 1) * 3;
-        ctx.fillRect(PX(p.pts[o]) - 1.2, PY(p.pts[o + 1]) - 1.2, 2.4, 2.4);
+        var o = (p.len - 1) * 3, r = 3.8;
+        ctx.drawImage(sprite, PX(p.pts[o]) - r, PY(p.pts[o + 1]) - r, r * 2, r * 2);
       }
     }
-    ctx.globalAlpha = 1;
+    ctx.restore();
   }
 
   function drawMarks() {
@@ -565,13 +586,13 @@
   }
 
   function draw() {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.setTransform(RS, 0, 0, RS, 0, 0);
     ctx.fillStyle = '#0b1020';
     ctx.fillRect(0, 0, W, H);
     if (P.view !== 'none') {
       paintField();
       ctx.save();
-      ctx.setTransform(1, 0, 0, -1, 0, H);
+      ctx.setTransform(RS, 0, 0, -RS, 0, H * RS);
       ctx.imageSmoothingEnabled = true;
       ctx.drawImage(off, 0, 0, W, H);
       ctx.restore();
