@@ -7,8 +7,8 @@
 <tr><th>项目名称</th><td colspan="3">流体模拟（FluidSimulation）</td></tr>
 <tr><th>GitHub 仓库</th><td colspan="3"><a href="https://github.com/tonghaiting/FluidSimulation">github.com/tonghaiting/FluidSimulation</a></td></tr>
 <tr><th>在线演示</th><td colspan="3"><a href="https://tonghaiting.github.io/FluidSimulation/">tonghaiting.github.io/FluidSimulation/</a><br><a href="https://tonghaiting.github.io/FluidSimulation/web/replay.html">tonghaiting.github.io/FluidSimulation/web/replay.html</a></td></tr>
-<tr><th>提交版本</th><td colspan="3">Git 标签 <code>v1.1-revision</code></td></tr>
-<tr><th>提交日期</th><td colspan="3">2026-12-01</td></tr>
+<tr><th>提交版本</th><td colspan="3">Git 标签 <code>v1.2-backend</code></td></tr>
+<tr><th>提交日期</th><td colspan="3">2026-12-02</td></tr>
 </table>
 <figure class="cover-shot"><img src="screenshots/replay-circle.png" alt="回放页中的卡门涡街">
 <figcaption>提交版本运行结果：圆柱绕流（Re = 300，224×132）的卡门涡街，回放页实时显示诊断量</figcaption></figure>
@@ -18,13 +18,14 @@
 ## 摘要
 
 本项目面向流体力学课程学习与课程报告的可视化需求，用 numpy 实现二维不可压缩
-Navier–Stokes 求解器（Chorin 投影法、半拉格朗日平流、浸没固体），并以两种形态交付：
+Navier–Stokes 求解器（Chorin 投影法、半拉格朗日平流、浸没固体），并提供可选的
+C++（AVX2/OpenMP）与 FP32 CUDA 加速后端；两种形态交付：
 命令行程序把示踪粒子轨迹与涡度场导出成紧凑数据，浏览器端既可直接回放 Python 结果，
-也能在可拖拽面板中实时求解，还支持导入 STL / OBJ / PNG 障碍物。默认工况（圆柱，Re = 300）
-给出 St = 0.244、|u|/u∞ = 2.03；物面无滑移用粘性 Dirichlet 实现，St 估计
-带幅值与过零间隔规则性双门槛；另附 St–Re 曲线与低 Re 回流区长度验证；28 个
-自动测试覆盖几何投影、掩膜编码、散度、St 估计与数据编码。仓库含完整运行说明、
-示例模型与在线演示。
+也能在可拖拽面板中实时求解（可用 Web Worker 并行），还支持导入 STL / OBJ / PNG 障碍物。
+默认工况（圆柱，Re = 300）给出 St = 0.244、|u|/u∞ = 2.03；物面无滑移用粘性 Dirichlet
+实现，St 估计带幅值与过零间隔规则性双门槛；另附 St–Re 曲线与低 Re 回流区长度验证；
+38 个自动测试覆盖几何投影、掩膜编码、散度、St 估计、数据编码与 C++ 后端对齐
+（未构建可选扩展时 10 个后端用例自动跳过）。仓库含完整运行说明、示例模型与在线演示。
 
 ## 提交材料与要求对照
 
@@ -34,9 +35,9 @@ Navier–Stokes 求解器（Chorin 投影法、半拉格朗日平流、浸没固
 | GitHub 仓库与在线演示链接 | 封面、在线演示与部署 |
 | 项目核心截图 | 封面、功能展示（交互实验台 / 模型导入 / 回放页） |
 | README 主要内容 | 本报告正文（与仓库 `README.md` 一致） |
-| 可评阅的项目版本 | Git 标签 `v1.1-revision` |
+| 可评阅的项目版本 | Git 标签 `v1.2-backend` |
 | 安装与运行说明 | 安装与运行、`requirements.txt` |
-| 测试与结果（含边界、异常） | 测试与结果（28 个自动用例、St–Re 与回流区验证、边界异常表） |
+| 测试与结果（含边界、异常） | 测试与结果（38 个自动用例，未构建 C++ 扩展时 10 个跳过；St–Re 与回流区验证、边界异常表） |
 | 课程知识与设计分析 | 课程知识与核心设计、数学模型、数值方法 |
 | 来源与 AI 使用声明 | 来源与 AI 使用声明 |
 
@@ -46,7 +47,7 @@ Navier–Stokes 求解器（Chorin 投影法、半拉格朗日平流、浸没固
 
 ## 项目概览
 
-用 numpy 求解二维不可压缩 Navier–Stokes 方程，让来流绕过浸没固体——圆柱 / 方块 / 椭圆，
+用 numpy/C++ 求解二维不可压缩 Navier–Stokes 方程，让来流绕过浸没固体——圆柱 / 方块 / 椭圆，
 或者你自己导入的 STL / OBJ 模型、PNG 轮廓图——
 把示踪粒子的运动轨迹与涡度场导出成紧凑数据；浏览器端既可以直接播放 Python 算好的结果，
 也可以在一个可拖拽的交互面板里实时求解——两种用法共用同一套离散格式。
@@ -63,14 +64,15 @@ Navier–Stokes 求解器（Chorin 投影法、半拉格朗日平流、浸没固
 | `web/model-import.js` | 浏览器端 STL/OBJ/图片解析与投影栅格化 |
 | `web/index.html` | **交互实验台**：拖拽障碍物、导入模型、调流体参数、实时诊断、导出 PNG / Python 命令 |
 | `web/replay.html` | 回放器：只读 Python 算好的结果，不做物理计算（数值最准，画质最好） |
-| `web/flow_data.js` | 导出结果（已提交，克隆仓库后直接打开页面就能看到） |
+| `web/flow_demo.js` | 随仓库提交的示例回放，克隆后可直接播放 |
+| `web/flow_data.js` | 本地生成的回放数据，优先播放，由 Git 忽略 |
 | `models/airfoil.stl` | 示例模型（NACA 0012 薄翼），试 `--stl` 用 |
 | `tools/make_airfoil.py` | 重新生成示例翼型的脚本（含几何参数说明） |
 | `tools/validation.py` | 可复现的物理验证：St–Re、低 Re 回流区长度、散度残差下限 |
-| `tests/` | 自动测试：投影面积、掩膜编码、求解器散度、St 估计、数据编码 |
+| `tests/` | 自动测试：投影面积、掩膜编码、求解器散度、St 估计、数据编码、C++ 后端与 NumPy 对齐 |
 | `docs/screenshots/` | README 与报告使用的截图 |
 | `docs/report.pdf` | 提交用报告（封面、README 主要内容与验收清单），源文件为 `docs/report.md` |
-| `requirements.txt` | Python 依赖（numpy、Pillow） |
+| `requirements.txt` | Python 依赖（numpy、Pillow；pybind11 与 setuptools 用于构建可选 C++ 后端） |
 
 ## 项目背景与目标
 
@@ -119,6 +121,39 @@ py fluid/run_sim.py --image outline.png --invert
 
 回放页只是播放器，改参数必须重跑 `run_sim.py`；交互页能自己算，但精度和画质不如 Python 版。
 
+### C++ CPU 后端（可选）
+
+默认是纯 NumPy 运行，不需要编译器。想加速 CPU 求解时，安装 C++17 编译器后（Windows
+用加载了 x64 Native Tools 环境的终端）在仓库根目录构建 pybind11 扩展：
+
+```powershell
+python setup_pressure_cpu.py build_ext --inplace
+python fluid/run_sim.py --cpu-stages step --threads 8
+```
+
+`--cpu-stages` 选择 C++ 内核范围：`pressure`（只替换压力投影）、`diffusion`（扩散 + 压力）
+或 `step`（完整物理步，OpenMP 按 tile 并行）。扩展不可用时 `auto` 自动回退 NumPy 并在
+stderr 提示；不传这些参数时行为与纯 NumPy 版本完全一致。
+
+### CUDA 后端
+
+安装 CUDA Toolkit、兼容的 C++ 编译器和 CMake 3.24 或更新版本。在 Windows 上用加载了 x64 Native Tools 环境的 PowerShell 构建，CUDA 架构 `120` 对应 RTX 50 系列。
+
+```powershell
+$pybind = python -m pybind11 --cmakedir
+cmake -S kernels -B build/cuda -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release -DCMAKE_CUDA_ARCHITECTURES=120 "-Dpybind11_DIR=$pybind" "-DPython_EXECUTABLE=$((Get-Command python).Source)"
+cmake --build build/cuda
+python fluid/run_sim.py --backend cuda --pressure-halo 3 --steps 12
+```
+
+Linux 下可省略 `-G "NMake Makefiles"`，按显卡填写 CUDA 架构。扩展通过 pybind11 接入。
+
+该后端把平流、扩散、涡度约束、边界处理和压力投影录进一个 CUDA Graph。速度、压力和工作区跨步留在显存。压力 Jacobi 默认每个 block 输出一个 32×8 tile。核心与 halo 按行展平后分给线程，用 shared memory 中的双缓冲推进多轮。`--cuda-pressure-tile-rows 4|8|16|32` 可以调整核心 tile 的高度。CUDA 支持固定 `--iters 1–60` 和 `--pressure-halo 1–16`，默认深度为 3。`--pressure-tol` 仍由 CPU C++ 后端提供。
+
+CUDA 涡度约束的归一化保护项取 `max(1e-12, 8 * eps_fp32 * abs(u_inf))`，减弱低于单精度分辨率的梯度。Graph 在构造求解器时固定网格和物理参数。
+
+Python 接口 `fluid.cuda_solver.CudaFluid.step()` 异步提交一步。`synchronize()` 等待队列完成，`snapshot()` 返回 FP32 的 `u/v/p` 主机副本。回放时在 GPU 上计算涡度降采样和 RK2 中点速度，在 CPU 上管理示踪粒子轨迹。
+
 ## 功能展示
 
 **交互实验台**（`web/index.html`）：默认圆柱工况实时计算，右侧面板同步给出散度、
@@ -156,7 +191,8 @@ Strouhal 数、速度峰值；拖拽物体、改参数都会即时重算。
 - **交给 Python 复算**：面板底部按当前参数生成等价命令行，复制即可在仓库根目录执行，
   用精度更高的 Python 版出正式结果。
 - **复制链接**：把整套配置编码进 URL `#hash`，刷新或分享都能还原同一个实验。
-- **每帧物理步数**：1× 是实时可视化（一帧一步，60 fps），8× 用来快速把尾流"跑定型"。
+- **每帧物理步数**：1× 每次推进一步，8× 用来加快尾流定型。
+- **CPU 并行度**：运行面板的滑块上限为浏览器报告的 `navigator.hardwareConcurrency`。1 使用原来的主线程 Gauss–Seidel。2 及以上用 Web Worker 并行执行粘性扩散和压力 Jacobi，动画在等待时继续显示最近完成的流场。支持直接打开本地文件和普通静态托管。
 
 浏览器里跑的是 `fluid-sim.js`，它和 `solver.py` 是同一套离散格式（半拉格朗日平流、
 隐式粘性、出流压力 Dirichlet、限幅涡度约束、浸没固体），**唯一区别是压力与隐式粘性
@@ -328,14 +364,22 @@ value = lo + (t + 1)/2 · (hi - lo)  # 区间记在 meta.path_ranges / meta.wmax
 | `--re` | 300 | 雷诺数 |
 | `--dt` | 1.0 | 时间步长，CFL = u∞·dt/h |
 | `--iters` | 60 | 压力 Poisson 迭代数 |
+| `--backend` | cpu | 求解后端：`cpu`（NumPy / C++）或 `cuda`（FP32 + CUDA Graph，需先构建扩展） |
+| `--cpu-stages` | pressure | C++ 内核范围：pressure（压力投影）/ diffusion（扩散 + 压力）/ step（完整物理步） |
+| `--pressure-kernel` | numpy | 压力内核：`numpy`，或 C++ 的 auto / scalar / avx2 / rolling；auto 不可用时回退 |
+| `--threads` `--schedule` `--tile-rows` | 1 / dynamic / 8 | `--cpu-stages step` 的 OpenMP 线程数、调度方式与 tile 行数 |
+| `--pressure-halo` | 1（CUDA 3） | 每个压力 tile 本地推进的轮数，少交换边界；CPU 1–12，CUDA 1–16 |
 | `--omega` | 1.0 | 超松弛因子；本实现里固体邻点已等效欠松弛，取 >1 会发散 |
 | `--vcg` | 0.08 | 涡度约束强度（每步速度增量占 u∞ 的比例）；Re ≲ 40 时建议设 0，否则会人为激出脱落 |
 | `--settle-transits` | 2.5 | 稳态等待几个流场穿越时间 |
-| `--periods` | 4.0 | 记录几个涡脱周期 |
+| `--periods` | 4.0 | 未指定 `--steps` 时，按几个估算脱涡周期录制 |
+| `--steps` | — | 录制阶段的物理步数，覆盖 `--periods`，不含预热。不能与 `--steady` 同用 |
 | `--record-every` | 2 | 每隔几步存一个轨迹点（2 让播放器能插值到 60 fps） |
 | `--frame-every` | 6 | 每隔几步存一张涡度场 |
 | `--sub` | 4 | 涡度场导出降采样倍数 |
 | `--steady` | — | 只跑到近定常；低 Re（≲ 40，配合 `--vcg 0`）时用 |
+
+例如 `py fluid/run_sim.py --size 50 --steps 3640` 会在预热后录制 3640 步。轨迹和涡度场按原采样间隔保存，录制短于任一采样间隔时，该项在最后一步采一次。
 
 ## 课程知识与核心设计
 
@@ -388,15 +432,21 @@ O(F·(nx/sub)·(ny/sub))。默认整份 `flow_data.js` 约 1.3 MB。
 
 ```bash
 py -m unittest discover -s tests -v
-# Ran 26 tests — OK
+# Ran 38 tests — OK（未构建 C++ 扩展时 skipped=10）
 ```
 
-28 个用例不依赖浏览器，临时文件都写在系统临时目录、不落进仓库，覆盖几何、求解器与数据格式三部分：
+38 个用例不依赖浏览器，临时文件都写在系统临时目录、不落进仓库，覆盖几何、求解器、
+数据格式与后端对齐四部分。其中 C++ 后端的 10 个用例需要先按上一节构建可选扩展，
+未构建时自动跳过，其余 28 个照常运行。另有 `tests/test_web_parallel.cjs` 用 Node
+（`node --test tests/test_web_parallel.cjs`）验证 Web Worker 分条 Jacobi 与主线程
+整体求解逐值一致，不依赖浏览器。
 
 | 测试文件 | 覆盖内容与代表用例 |
 | --- | --- |
 | `tests/test_geometry.py` | 几何导入与掩膜：翼型三轴投影面积（z=72、y=392、x=168 格）；掩膜位打包与 JS 端位序一致（首格在首字节最低位）；图片暗部 / 反相 / alpha 优先级；退化投影、未知扩展名、全白图片分别报错 |
 | `tests/test_solver.py` | 求解器与数据格式：圆 / 方 / 椭圆掩膜面积；投影后散度下降、固体无滑移、通道壁面摩擦（Poiseuille 型剖面）；双线性插值在线性场上精确、域外钳制；合成 0.2 Hz 信号的 St 估计误差 < 0.01，低幅噪声与过零间隔散乱的信号判为无涡街（St = 0）；int16 编解码误差有界且正确削顶；粒子轨迹不出域 |
+| `tests/test_pressure_cpu.py` | C++ 后端对齐：压力投影、扩散与整步推进逐值与 NumPy 一致（rtol 1e-13，含掩膜、出流与向量尾部）；粘性步固壁邻点按无滑移 Dirichlet 处理；记录帧与示踪粒子不随线程数变化。需要构建扩展，否则整类跳过 |
+| `tests/test_web_parallel.cjs` | Web Worker 并行：分条 halo Jacobi 在不均匀条宽、掩膜与出流边界下与整体求解逐值一致（Node 自带 test runner） |
 
 ### 物理结果
 
@@ -557,7 +607,7 @@ Poisson 与跨两格中心差分（散度和梯度）的模板不匹配——是
 Pages 的分支源只允许根目录或 `/docs` 两个位置，`/web` 这类子目录选不到。
 所以根目录放了一个 `index.html`，只做一件事：跳到 `web/index.html`。
 页面本身都在 `web/` 里，全部相对路径引用，本地 `file://` 和线上 `https://` 都能跑。
-回放页的数据 `flow_data.js` 已随仓库提交，克隆后不用重跑 Python 就能看到结果。
+回放页优先播放本地生成的 `flow_data.js`。首次克隆或静态部署时，页面会自动载入仓库附带的 `flow_demo.js`。
 
 ## 来源与 AI 使用声明
 
@@ -572,8 +622,9 @@ Pages 的分支源只允许根目录或 `/docs` 两个位置，`/web` 这类子�
 中的部分代码与默认参数；逐项运行并验收交互页、回放页与命令行流程，确认
 截图与最终提交版本一致
 
-验证方法及结果：py -m unittest discover -s tests -v 的 28 个用例全部通过
-（约 2.3 s）；默认工况诊断量与理论对照（St = 0.244，文献约 0.21；
+验证方法及结果：py -m unittest discover -s tests -v 的 38 个用例全部通过
+（未构建可选 C++ 扩展时 10 个后端对齐用例自动跳过，其余 28 个约 2 s 跑完）；
+默认工况诊断量与理论对照（St = 0.244，文献约 0.21；
 |u|/u∞ = 2.03，略高于无界势流上界 2.00，与 21% 阻塞使间隙流加速的方向
 一致）；另用 tools/validation.py 做了 St–Re 曲线（Re = 100–1000）、低 Re
 回流区长度与散度残差下限的验证；同工况下 Python 与 JS 两套实现互相对照
@@ -601,12 +652,17 @@ Pages 的分支源只允许根目录或 `/docs` 两个位置，`/web` 这类子�
 - Chorin (1968)：投影法（pressure correction）；
 - NACA 0012 厚度分布公式：models/airfoil.stl 的示例几何，由
   tools/make_airfoil.py 生成；
-- numpy、Pillow：数值运算与图像读取；
+- numpy、Pillow：数值运算与图像读取；pybind11、OpenMP、CUDA：可选后端；
+  三个 PR 均为课程同学提交、经审查与测试后合并：
+  GMyhf 的 PR #1（粘性步无滑移固壁与散度残差解释修正）、
+  Qianyv-Li8262 的 PR #2（C++/CUDA 后端、Web Worker 并行与回放渲染加速，
+  合并时扩散核同步改为无滑移边界）；
 - Playwright：仅用于自动截图与页面测试，不参与交付物的运行。
-以上文献只提供算法思想，项目代码为自行实现，没有直接复制其他项目的代码。
+以上文献只提供算法思想。除上述已合并的课程同学 PR 以外，项目代码为自行实现，
+没有直接复制其他项目的代码。
 ```
 
 
 ---
 
-报告生成日期：2026-12-01 · 对应代码版本：Git 标签 `v1.1-revision`
+报告生成日期：2026-12-02 · 对应代码版本：Git 标签 `v1.2-backend`
