@@ -7,7 +7,7 @@
 <tr><th>项目名称</th><td colspan="3">流体模拟（FluidSimulation）</td></tr>
 <tr><th>GitHub 仓库</th><td colspan="3"><a href="https://github.com/tonghaiting/FluidSimulation">github.com/tonghaiting/FluidSimulation</a></td></tr>
 <tr><th>在线演示</th><td colspan="3"><a href="https://tonghaiting.github.io/FluidSimulation/">tonghaiting.github.io/FluidSimulation/</a><br><a href="https://tonghaiting.github.io/FluidSimulation/web/replay.html">tonghaiting.github.io/FluidSimulation/web/replay.html</a></td></tr>
-<tr><th>提交版本</th><td colspan="3">Git 标签 <code>v1.2-backend</code></td></tr>
+<tr><th>提交版本</th><td colspan="3">Git 标签 <code>v1.3-multigrid</code></td></tr>
 <tr><th>提交日期</th><td colspan="3">2026-12-02</td></tr>
 </table>
 <figure class="cover-shot"><img src="screenshots/replay-circle.png" alt="回放页中的卡门涡街">
@@ -24,8 +24,9 @@ C++（AVX2/OpenMP）与 FP32 CUDA 加速后端；两种形态交付：
 也能在可拖拽面板中实时求解（可用 Web Worker 并行），还支持导入 STL / OBJ / PNG 障碍物。
 默认工况（圆柱，Re = 300）给出 St = 0.244、|u|/u∞ = 2.03；物面无滑移用粘性 Dirichlet
 实现，St 估计带幅值与过零间隔规则性双门槛；另附 St–Re 曲线与低 Re 回流区长度验证；
-38 个自动测试覆盖几何投影、掩膜编码、散度、St 估计、数据编码与 C++ 后端对齐
-（未构建可选扩展时 10 个后端用例自动跳过）。仓库含完整运行说明、示例模型与在线演示。
+压力阶段可选几何多重网格 V-cycle（`--mg-cycles`），CUDA 后端另含时域分块扩散；
+48 个自动测试覆盖几何投影、掩膜编码、散度、St 估计、数据编码与 C++/CUDA 后端对齐
+（未构建可选扩展或无 GPU 时 20 个后端用例自动跳过）。仓库含完整运行说明、示例模型与在线演示。
 
 ## 提交材料与要求对照
 
@@ -35,9 +36,9 @@ C++（AVX2/OpenMP）与 FP32 CUDA 加速后端；两种形态交付：
 | GitHub 仓库与在线演示链接 | 封面、在线演示与部署 |
 | 项目核心截图 | 封面、功能展示（交互实验台 / 模型导入 / 回放页） |
 | README 主要内容 | 本报告正文（与仓库 `README.md` 一致） |
-| 可评阅的项目版本 | Git 标签 `v1.2-backend` |
+| 可评阅的项目版本 | Git 标签 `v1.3-multigrid` |
 | 安装与运行说明 | 安装与运行、`requirements.txt` |
-| 测试与结果（含边界、异常） | 测试与结果（38 个自动用例，未构建 C++ 扩展时 10 个跳过；St–Re 与回流区验证、边界异常表） |
+| 测试与结果（含边界、异常） | 测试与结果（48 个自动用例，未构建扩展或无 GPU 时 20 个跳过；St–Re 与回流区验证、边界异常表） |
 | 课程知识与设计分析 | 课程知识与核心设计、数学模型、数值方法 |
 | 来源与 AI 使用声明 | 来源与 AI 使用声明 |
 
@@ -69,7 +70,10 @@ C++（AVX2/OpenMP）与 FP32 CUDA 加速后端；两种形态交付：
 | `models/airfoil.stl` | 示例模型（NACA 0012 薄翼），试 `--stl` 用 |
 | `tools/make_airfoil.py` | 重新生成示例翼型的脚本（含几何参数说明） |
 | `tools/validation.py` | 可复现的物理验证：St–Re、低 Re 回流区长度、散度残差下限 |
-| `tests/` | 自动测试：投影面积、掩膜编码、求解器散度、St 估计、数据编码、C++ 后端与 NumPy 对齐 |
+| `kernels/` | 可选 C++/CUDA 内核：AVX2/OpenMP 压力与扩散、几何多重网格、CUDA Graph（用法见 `README_pressure_cpu.md`） |
+| `setup_pressure_cpu.py` | 构建 C++ pybind11 扩展（`fluid._pressure_cpu`） |
+| `docs/cuda-grid-throughput-handoff.md` | CUDA 大网格吞吐与 L2 复用的实验记录（PR #3 附） |
+| `tests/` | 自动测试：投影面积、掩膜编码、求解器散度、St 估计、数据编码、C++/CUDA 后端与 NumPy 对齐 |
 | `docs/screenshots/` | README 与报告使用的截图 |
 | `docs/report.pdf` | 提交用报告（封面、README 主要内容与验收清单），源文件为 `docs/report.md` |
 | `requirements.txt` | Python 依赖（numpy、Pillow；pybind11 与 setuptools 用于构建可选 C++ 后端） |
@@ -144,6 +148,7 @@ $pybind = python -m pybind11 --cmakedir
 cmake -S kernels -B build/cuda -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release -DCMAKE_CUDA_ARCHITECTURES=120 "-Dpybind11_DIR=$pybind" "-DPython_EXECUTABLE=$((Get-Command python).Source)"
 cmake --build build/cuda
 python fluid/run_sim.py --backend cuda --pressure-halo 3 --steps 12
+python fluid/run_sim.py --backend cuda --mg-cycles 3 --cuda-pressure-tile-rows 16
 ```
 
 Linux 下可省略 `-G "NMake Makefiles"`，按显卡填写 CUDA 架构。扩展通过 pybind11 接入。
@@ -151,6 +156,16 @@ Linux 下可省略 `-G "NMake Makefiles"`，按显卡填写 CUDA 架构。扩展
 该后端把平流、扩散、涡度约束、边界处理和压力投影录进一个 CUDA Graph。速度、压力和工作区跨步留在显存。压力 Jacobi 默认每个 block 输出一个 32×8 tile。核心与 halo 按行展平后分给线程，用 shared memory 中的双缓冲推进多轮。`--cuda-pressure-tile-rows 4|8|16|32` 可以调整核心 tile 的高度。CUDA 支持固定 `--iters 1–60` 和 `--pressure-halo 1–16`，默认深度为 3。`--pressure-tol` 仍由 CPU C++ 后端提供。
 
 CUDA 涡度约束的归一化保护项取 `max(1e-12, 8 * eps_fp32 * abs(u_inf))`，减弱低于单精度分辨率的梯度。Graph 在构造求解器时固定网格和物理参数。
+
+CUDA 速度扩散用寄存器保存每线程的一段连续旧行，warp shuffle 交换左右邻点，shared memory 交换相邻 warp 的上下边缘。每批把 `H` 轮 Jacobi 留在片上推进，分批尾部按剩余轮数执行。`--cuda-diffusion-halo 1–15` 设置批深，`--cuda-diffusion-tile-rows 8|16|24|32` 设置核心高度。默认 `H=5`、24 行，`--iters 60` 的 15 轮扩散在 Graph 里分为 3 批。`H>8` 使用两组并排的 warp，扩大输入 tile 的宽度。
+
+CUDA 对照选项包括 `--cuda-diffusion-chebyshev N`（N 次 Chebyshev 更新求速度扩散）和 `--cuda-pressure-chebyshev-min L`（使用谱区间 `[L, 2]` 的压力多重网格平滑器，要求 `--mg-cycles`）。`--cuda-diffusion-soa` 单独切换 shared memory 边缘布局。`--cuda-diffusion-cluster` 在支持的设备上用两个 block 交换分布式 shared memory。
+
+`--cuda-tf32 coarse` 在 FP32 残差下传后对粗层修正的平滑使用 TF32 MMA。`--cuda-tf32 correction` 用 FP32 计算扩散缺陷和每个压力 V-cycle 的缺陷，再用 TF32 MMA 计算修正场的五点更新。修正量用 FP32 回加。`--cuda-tf32 all` 将当前场直接送进 TF32 MMA，也将平流插值、速度差分和多重网格传递纳入试验。MMA 都用 FP32 累加，要求 CUDA 计算能力 8.0 以上和 `--mg-cycles`。TF32 扩散试验使用常规 shared tile 布局。默认 `--cuda-tf32 off`。
+
+### 多重网格压力求解
+
+`--mg-cycles 3` 将压力阶段切换为 3 个几何 V-cycle。`--backend cuda` 使用 FP32，粗网格校正、插值与平滑都录在同一个 CUDA Graph 中。CPU 用 `--cpu-stages step --mg-cycles 3 --threads 12 --tile-rows 16` 启用 FP64 版本。两端共用粗网格几何和边界系数，使用原来的细网格五点 Poisson 算子。多重网格模式下 `--iters` 仍控制扩散轮数，CUDA 的 Jacobi 时域分块参数 `--pressure-halo` 仅用于普通 Jacobi。回放文件会记录所用的多重网格周期数。
 
 Python 接口 `fluid.cuda_solver.CudaFluid.step()` 异步提交一步。`synchronize()` 等待队列完成，`snapshot()` 返回 FP32 的 `u/v/p` 主机副本。回放时在 GPU 上计算涡度降采样和 RK2 中点速度，在 CPU 上管理示踪粒子轨迹。
 
@@ -368,7 +383,10 @@ value = lo + (t + 1)/2 · (hi - lo)  # 区间记在 meta.path_ranges / meta.wmax
 | `--cpu-stages` | pressure | C++ 内核范围：pressure（压力投影）/ diffusion（扩散 + 压力）/ step（完整物理步） |
 | `--pressure-kernel` | numpy | 压力内核：`numpy`，或 C++ 的 auto / scalar / avx2 / rolling；auto 不可用时回退 |
 | `--threads` `--schedule` `--tile-rows` | 1 / dynamic / 8 | `--cpu-stages step` 的 OpenMP 线程数、调度方式与 tile 行数 |
-| `--pressure-halo` | 1（CUDA 3） | 每个压力 tile 本地推进的轮数，少交换边界；CPU 1–12，CUDA 1–16 |
+| `--pressure-halo` | 1（CUDA 3） | 每个压力 tile 本地推进的轮数，少交换边界；CPU 1–12，CUDA 1–16（普通 Jacobi 路径） |
+| `--mg-cycles` | — | 1–60：压力阶段改用几何多重网格 V-cycle，需 C++ 后端；`--iters` 仍控制扩散轮数 |
+| `--cuda-diffusion-halo` `--cuda-diffusion-tile-rows` | 5 / 24 | CUDA 分块扩散在片上推进的轮数（1–15）与核心高度（8/16/24/32） |
+| CUDA 试验项 | — | `--cuda-diffusion-chebyshev`、`--cuda-pressure-chebyshev-min`、`--cuda-diffusion-soa/cluster`、`--cuda-tf32 off\|coarse\|correction\|all`，详见"CUDA 后端" |
 | `--omega` | 1.0 | 超松弛因子；本实现里固体邻点已等效欠松弛，取 >1 会发散 |
 | `--vcg` | 0.08 | 涡度约束强度（每步速度增量占 u∞ 的比例）；Re ≲ 40 时建议设 0，否则会人为激出脱落 |
 | `--settle-transits` | 2.5 | 稳态等待几个流场穿越时间 |
@@ -432,12 +450,13 @@ O(F·(nx/sub)·(ny/sub))。默认整份 `flow_data.js` 约 1.3 MB。
 
 ```bash
 py -m unittest discover -s tests -v
-# Ran 38 tests — OK（未构建 C++ 扩展时 skipped=10）
+# Ran 48 tests — OK（未构建扩展与无 GPU 时 skipped=20）
 ```
 
-38 个用例不依赖浏览器，临时文件都写在系统临时目录、不落进仓库，覆盖几何、求解器、
-数据格式与后端对齐四部分。其中 C++ 后端的 10 个用例需要先按上一节构建可选扩展，
-未构建时自动跳过，其余 28 个照常运行。另有 `tests/test_web_parallel.cjs` 用 Node
+48 个用例不依赖浏览器，临时文件都写在系统临时目录、不落进仓库，覆盖几何、求解器、
+数据格式与后端对齐四部分。其中 C++/CUDA 后端的 20 个用例需要先构建可选扩展
+（CUDA 用例还需要可用的 NVIDIA GPU），未满足时自动跳过，其余 28 个照常运行。
+另有 `tests/test_web_parallel.cjs` 用 Node
 （`node --test tests/test_web_parallel.cjs`）验证 Web Worker 分条 Jacobi 与主线程
 整体求解逐值一致，不依赖浏览器。
 
@@ -445,7 +464,9 @@ py -m unittest discover -s tests -v
 | --- | --- |
 | `tests/test_geometry.py` | 几何导入与掩膜：翼型三轴投影面积（z=72、y=392、x=168 格）；掩膜位打包与 JS 端位序一致（首格在首字节最低位）；图片暗部 / 反相 / alpha 优先级；退化投影、未知扩展名、全白图片分别报错 |
 | `tests/test_solver.py` | 求解器与数据格式：圆 / 方 / 椭圆掩膜面积；投影后散度下降、固体无滑移、通道壁面摩擦（Poiseuille 型剖面）；双线性插值在线性场上精确、域外钳制；合成 0.2 Hz 信号的 St 估计误差 < 0.01，低幅噪声与过零间隔散乱的信号判为无涡街（St = 0）；int16 编解码误差有界且正确削顶；粒子轨迹不出域 |
-| `tests/test_pressure_cpu.py` | C++ 后端对齐：压力投影、扩散与整步推进逐值与 NumPy 一致（rtol 1e-13，含掩膜、出流与向量尾部）；粘性步固壁邻点按无滑移 Dirichlet 处理；记录帧与示踪粒子不随线程数变化。需要构建扩展，否则整类跳过 |
+| `tests/test_pressure_cpu.py` | C++ 后端对齐：压力投影、扩散与整步推进逐值与 NumPy 一致（rtol 1e-13，含掩膜、出流与向量尾部）；粘性步固壁邻点按无滑移 Dirichlet 处理；多重网格与 60 轮 Jacobi 解同一 Poisson 问题、串行与多线程整步一致；记录帧与示踪粒子不随线程数变化。需要构建扩展，否则整类跳过 |
+| `tests/test_cuda_diffusion.py` | CUDA 分块扩散：固体通道壁面的无滑移摩擦让近壁速度显著降低。需要构建 CUDA 扩展与 GPU |
+| `tests/test_cuda_multigrid.py` | CUDA 多重网格：与 CPU 多重网格逐值一致（rtol 3e-5，含奇数网格与部分粗 tile）、不同压力 tile 高度结果不变、TF32 试验模式与普通路径的偏差有界。需要构建 CUDA 扩展与 GPU |
 | `tests/test_web_parallel.cjs` | Web Worker 并行：分条 halo Jacobi 在不均匀条宽、掩膜与出流边界下与整体求解逐值一致（Node 自带 test runner） |
 
 ### 物理结果
@@ -622,9 +643,9 @@ Pages 的分支源只允许根目录或 `/docs` 两个位置，`/web` 这类子�
 中的部分代码与默认参数；逐项运行并验收交互页、回放页与命令行流程，确认
 截图与最终提交版本一致
 
-验证方法及结果：py -m unittest discover -s tests -v 的 38 个用例全部通过
-（未构建可选 C++ 扩展时 10 个后端对齐用例自动跳过，其余 28 个约 2 s 跑完）；
-默认工况诊断量与理论对照（St = 0.244，文献约 0.21；
+验证方法及结果：py -m unittest discover -s tests -v 的 48 个用例全部通过
+（未构建可选扩展或无 GPU 时 20 个 C++/CUDA 后端用例自动跳过，其余 28 个
+约 2.4 s 跑完）；默认工况诊断量与理论对照（St = 0.244，文献约 0.21；
 |u|/u∞ = 2.03，略高于无界势流上界 2.00，与 21% 阻塞使间隙流加速的方向
 一致）；另用 tools/validation.py 做了 St–Re 曲线（Re = 100–1000）、低 Re
 回流区长度与散度残差下限的验证；同工况下 Python 与 JS 两套实现互相对照
@@ -656,7 +677,9 @@ Pages 的分支源只允许根目录或 `/docs` 两个位置，`/web` 这类子�
   三个 PR 均为课程同学提交、经审查与测试后合并：
   GMyhf 的 PR #1（粘性步无滑移固壁与散度残差解释修正）、
   Qianyv-Li8262 的 PR #2（C++/CUDA 后端、Web Worker 并行与回放渲染加速，
-  合并时扩散核同步改为无滑移边界）；
+  合并时扩散核同步改为无滑移边界）、
+  Qianyv-Li8262 的 PR #3（CPU/CUDA 几何多重网格、CUDA 分块扩散与 TF32
+  试验，合并时统一各后端的无滑移物面与 Worker 扩散边界）；
 - Playwright：仅用于自动截图与页面测试，不参与交付物的运行。
 以上文献只提供算法思想。除上述已合并的课程同学 PR 以外，项目代码为自行实现，
 没有直接复制其他项目的代码。
@@ -665,4 +688,4 @@ Pages 的分支源只允许根目录或 `/docs` 两个位置，`/web` 这类子�
 
 ---
 
-报告生成日期：2026-12-02 · 对应代码版本：Git 标签 `v1.2-backend`
+报告生成日期：2026-12-02 · 对应代码版本：Git 标签 `v1.3-multigrid`
