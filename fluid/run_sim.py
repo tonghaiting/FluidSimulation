@@ -110,12 +110,29 @@ def parse_args():
     w.add_argument("--dt", type=float, default=1.0,
                    help="时间步长；取 CFL=u_inf*dt/h≈1 时半拉格朗日的数值粘性最小")
     w.add_argument("--iters", type=int, default=60, help="压力 Poisson 的迭代数")
+    w.add_argument("--backend", choices=["cpu", "cuda"], default="cpu",
+                   help="cuda 使用 FP32 完整物理步与 CUDA Graph")
+    w.add_argument("--pressure-kernel", choices=["numpy", "auto", "scalar", "avx2", "rolling"],
+                   help="压力投影内核。auto 优先使用 C++，不可用时回退到 NumPy")
+    w.add_argument("--cpu-stages", choices=["pressure", "diffusion", "step"], default="pressure",
+                   help="C++ 范围：压力，扩散加压力，或者完整物理步")
+    w.add_argument("--threads", type=int, default=1, help="完整 C++ 步进的 OpenMP 线程数")
+    w.add_argument("--tile-rows", type=int, default=8, help="每个 OpenMP tile 的行数")
+    w.add_argument("--pressure-halo", type=int, choices=range(1, 17), metavar="1–16",
+                   help="每个压力 tile 在本地推进几轮。CPU 支持 1–12，默认 1。CUDA 支持 1–16，默认 3")
+    w.add_argument("--cuda-pressure-tile-rows", type=int, choices=[4, 8, 16, 32],
+                   help="CUDA 压力 tile 的核心高度，默认 8 行")
+    w.add_argument("--schedule", choices=["dynamic", "pinned-dynamic", "static", "weighted"],
+                   default="dynamic", help="完整 C++ 物理步的 OpenMP 调度方式")
+    w.add_argument("--pressure-tol", type=float, default=None,
+                   help="C++ 后端的压力 Poisson 残差无穷范数阈值")
     w.add_argument("--omega", type=float, default=1.0,
                    help="逐次超松弛因子；本实现里固体邻点已等效欠松弛，取 >1 会发散")
     w.add_argument("--vcg", type=float, default=0.08,
                    help="涡度约束强度 eps，含义是每步速度增量上限占 u_inf 的比例，建议 0~0.3")
     w.add_argument("--settle-transits", type=float, default=2.5, help="稳态等待几个穿越时间")
-    w.add_argument("--periods", type=float, default=4.0, help="记录几个涡脱周期")
+    w.add_argument("--periods", type=float, default=4.0, help="未指定 --steps 时，按几个估算脱涡周期录制")
+    w.add_argument("--steps", type=int, help="录制阶段的物理步数，覆盖 --periods，不含预热")
     w.add_argument("--record-every", type=int, default=2,
                    help="每隔几步存一个轨迹点；取 2 时播放器能插值到 60 fps，取 4 更省体积")
     w.add_argument("--frame-every", type=int, default=6,
@@ -124,7 +141,87 @@ def parse_args():
     w.add_argument("--tracers", type=int, default=170)
     w.add_argument("--seed", type=int, default=7)
     w.add_argument("--steady", action="store_true", help="只跑到近定常，低 Re 时用")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.backend == "cuda":
+        if (args.pressure_kernel is not None or args.cpu_stages != "pressure" or
+                args.threads != 1 or args.tile_rows != 8 or args.schedule != "dynamic"):
+            p.error("--backend cuda 使用独立内核，不接受 CPU 内核配置")
+        if args.pressure_tol is not None:
+            p.error("--backend cuda 只支持固定轮数；--pressure-tol 需要 CPU C++ 后端")
+        args.pressure_halo = args.pressure_halo or 3
+        args.cuda_pressure_tile_rows = args.cuda_pressure_tile_rows or 8
+        if not 1 <= args.iters <= 60:
+            p.error("--backend cuda 要求 --iters 为 1–60")
+    else:
+        if args.cuda_pressure_tile_rows is not None:
+            p.error("--cuda-pressure-tile-rows 需要 --backend cuda")
+        args.pressure_halo = args.pressure_halo or 1
+        if args.pressure_halo > 12:
+            p.error("CPU 后端的 --pressure-halo 范围为 1–12")
+        if args.pressure_kernel is None:
+            args.pressure_kernel = "numpy" if args.cpu_stages == "pressure" else "auto"
+        if args.pressure_kernel == "numpy" and args.cpu_stages != "pressure":
+            p.error("--cpu-stages diffusion/step 需要 C++ 压力内核")
+        if args.threads < 1 or args.tile_rows < 1:
+            p.error("--threads 和 --tile-rows 必须是正整数")
+        if args.cpu_stages != "step" and (args.threads != 1 or args.schedule != "dynamic"):
+            p.error("多线程和绑核调度需要 --cpu-stages step")
+        if args.cpu_stages != "step" and args.pressure_halo != 1:
+            p.error("--pressure-halo 需要 --cpu-stages step")
+        if args.pressure_kernel == "numpy" and args.pressure_tol is not None:
+            p.error("--pressure-tol 需要 C++ 压力后端")
+        if args.pressure_kernel not in ("numpy", "auto") and not 1 <= args.iters <= 60:
+            p.error("C++ 压力后端的 --iters 范围为 1–60")
+    if args.pressure_tol is not None and (not np.isfinite(args.pressure_tol) or args.pressure_tol < 0):
+        p.error("--pressure-tol 必须是非负有限数")
+    if min(args.record_every, args.frame_every, args.sub) < 1:
+        p.error("--record-every、--frame-every 和 --sub 必须是正整数")
+    if args.steps is not None and args.steps < 1:
+        p.error("--steps 必须是正整数")
+    if args.steps is not None and args.steady:
+        p.error("--steps 和 --steady 不能同时使用")
+    return args
+
+
+def select_backend(args):
+    if args.backend == "cuda":
+        try:
+            if __package__:
+                from .cuda_solver import CudaFluid
+            else:
+                from cuda_solver import CudaFluid
+        except ImportError as exc:
+            sys.exit(f"无法加载 CUDA 扩展 ({exc})。请按 README 构建后重试。")
+        return CudaFluid, {"pressure_halo": args.pressure_halo, "pressure_tile_rows": args.cuda_pressure_tile_rows}
+    if args.pressure_kernel == "numpy":
+        return Fluid, {}
+    automatic = args.pressure_kernel == "auto"
+    if automatic and not 1 <= args.iters <= 60:
+        print("C++ 后端支持 1–60 轮，此次使用 NumPy 按 --iters 固定迭代。", file=sys.stderr)
+        args.pressure_kernel = "numpy"
+        return Fluid, {}
+    try:
+        from cpu_solver import CpuDiffusionFluid, CpuPressureFluid, CpuStepFluid
+    except ImportError as exc:
+        if not automatic:
+            sys.exit(f"无法加载 CPU 扩展 ({exc})。可构建扩展或使用 --pressure-kernel auto。")
+        note = "，按 --iters 固定迭代" if args.pressure_tol is not None else ""
+        print(f"CPU 扩展不可用 ({exc})，使用 NumPy{note}。", file=sys.stderr)
+        args.pressure_kernel = "numpy"
+        return Fluid, {}
+    if args.schedule != "dynamic" and sys.platform != "win32":
+        if not automatic:
+            sys.exit("绑核调度需要 Windows。此平台可使用 --schedule dynamic。")
+        print("此平台未提供绑核后端，使用 OpenMP 动态调度。", file=sys.stderr)
+        args.schedule = "dynamic"
+    if automatic:
+        args.pressure_kernel = "rolling"
+    solver = {"pressure": CpuPressureFluid, "diffusion": CpuDiffusionFluid, "step": CpuStepFluid}[args.cpu_stages]
+    options = {"pressure_kernel": args.pressure_kernel, "pressure_tol": args.pressure_tol}
+    if args.cpu_stages == "step":
+        options.update(threads=args.threads, tile_rows=args.tile_rows, schedule=args.schedule,
+                       pressure_halo=args.pressure_halo)
+    return solver, options
 
 
 def main():
@@ -152,9 +249,9 @@ def main():
     if a.dt * a.u > 1.0:
         print("warning: CFL = u_inf*dt/h = %.2f > 1，半拉格朗日仍稳定但更耗散" % (a.dt * a.u))
 
-    f = Fluid(a.nx, a.ny, solid=solid, u_inf=a.u, dt=a.dt, nu=nu,
-              iters=a.iters, vorticity_gain=a.vcg, omega=a.omega)
-    rng = np.random.default_rng(a.seed)
+    solver_class, pressure_options = select_backend(a)
+    f = solver_class(a.nx, a.ny, solid=solid, u_inf=a.u, dt=a.dt, nu=nu,
+                     iters=a.iters, vorticity_gain=a.vcg, omega=a.omega, **pressure_options)
     t_period = D / (ST_GUESS * a.u)
     transit_steps = a.nx / (a.u * a.dt)
     settle = max(50, int(round(a.settle_transits * transit_steps)))
@@ -162,34 +259,66 @@ def main():
     print("grid %dx%d  solid_cells=%d  D=%.1f  Re=%.0f  nu=%.5f  dt=%.2f  iters=%d  omega=%.2f%s"
           % (a.nx, a.ny, int(solid.sum()), D, a.re, nu, a.dt, a.iters, a.omega,
              "  model=%s(%s)" % (os.path.basename(model[1]), a.axis) if model else ""))
-    clock = time.time()
     for k in range(settle):
         f.step()
-        if (k + 1) % max(1, settle // 6) == 0:
+        if k + 1 == settle or (k + 1) % max(1, settle // 6) == 0:
+            before, after = f.div_rms
             print("  settling %5d/%d  t=%7.1f  div_rms %.2e -> %.2e"
-                  % (k + 1, settle, f.time, f.div_rms[0], f.div_rms[1]), flush=True)
+                  % (k + 1, settle, f.time, before, after), flush=True)
 
-    ticks = 1 if a.steady else max(8, int(round(a.periods * t_period / (a.dt * a.record_every))))
-    tr = TracerSet(f, count=a.tracers, max_points=ticks + 4, fill=True, rng=rng)
+    if a.steps is None:
+        ticks = 1 if a.steady else max(8, int(round(a.periods * t_period / (a.dt * a.record_every))))
+        total = ticks * a.record_every
+        periods = 0.0 if a.steady else a.periods
+    else:
+        total = a.steps
+        # 短录制至少在最后一步采一次轨迹和涡度场。
+        a.record_every = min(a.record_every, total)
+        a.frame_every = min(a.frame_every, total)
+        ticks = total // a.record_every
+        periods = total * a.dt / t_period if t_period > 0.0 else 0.0
     probe_x = int(min(a.nx - 2, cx + 4.0 * D))
     probe_dt = a.record_every * a.dt
-    frames, probe = [], []
-    total = ticks * a.record_every
+    make_recorder = getattr(f, 'make_tracer_recorder', None)
+    recorder = (make_recorder(a.tracers, ticks + 4, a.record_every, a.frame_every, a.sub, probe_x, cy, a.seed)
+                if make_recorder is not None else None)
+    if recorder is None:
+        tr = TracerSet(f, count=a.tracers, max_points=ticks + 4, fill=True, rng=np.random.default_rng(a.seed))
+        frames, probe = [], []
+    recording_start = time.perf_counter()
+    previous_time, previous_step = recording_start, 0
+    progress_every = max(1, (total + 19) // 20)
+    recorder_name = "CUDA" if a.backend == "cuda" else ("C++" if recorder is not None else "Python/NumPy")
+    print(f"  recording 0/{total}  recorder={recorder_name}", flush=True)
     tick = 0
-    for k in range(total):
-        f.step()
-        hit = (k + 1) % a.record_every == 0
-        if hit:
-            tick += 1
-            probe.append(float(f.v[cy, probe_x]))
-        tr.advance(record=hit, tick=tick - 1)
-        if (k + 1) % a.frame_every == 0:
-            frames.append(block_mean(f.vorticity(), a.sub))
-    segs = tr.flush()
+    for done in range(1, total + 1):
+        if recorder is not None:
+            f.step_and_move_particles(recorder)
+        else:
+            f.step()
+            hit = done % a.record_every == 0
+            if hit:
+                tick += 1
+                probe.append(float(f.v[cy, probe_x]))
+            tr.advance(record=hit, tick=tick - 1)
+            if done % a.frame_every == 0:
+                frames.append(block_mean(f.vorticity(), a.sub))
+        if done == total or done % progress_every == 0:
+            now = time.perf_counter()
+            ms_per_step = (now - previous_time) * 1000.0 / (done - previous_step)
+            captured = recorder.frame_count if recorder is not None else len(frames)
+            print(f"  recording {done:5d}/{total}  t={f.time:7.1f}  frames={captured}  "
+                  f"{ms_per_step:.2f} ms/step (physics + recording)", flush=True)
+            previous_time, previous_step = now, done
+    if recorder is not None:
+        segs, frames, probe = recorder.finish()
+    else:
+        segs = tr.flush()
     starts = np.array([s[0] for s in segs], dtype=np.int64)
     pts = [s[1] for s in segs]
     print("recorded %d steps in %.1fs  paths=%d  frames=%d  probe_x=%d"
-          % (total, time.time() - clock, len(pts), len(frames), probe_x))
+          % (total, time.perf_counter() - recording_start, len(pts), len(frames), probe_x), flush=True)
+    print("  encoding replay frames and particle paths...", flush=True)
 
     freq = shed_frequency(probe, probe_dt, min_std=0.04 * a.u)
     st = freq * D / a.u
@@ -213,14 +342,15 @@ def main():
            if model else
            {"shape": a.shape, "cx": float(cx), "cy": float(cy),
             "size": float(a.size), "ratio": float(a.ratio), "angle": float(a.angle)})
+    before, after = f.div_rms
     data = {
         "meta": {
             "nx": a.nx, "ny": a.ny, "dt": a.dt, "u_inf": a.u, "nu": nu, "re": a.re,
             "iters": a.iters, "omega": a.omega, "vcg": a.vcg, "D": D, "cfl": a.u * a.dt,
             "record_every": a.record_every, "frame_every": a.frame_every,
-            "ticks": ticks, "periods": 0.0 if a.steady else a.periods,
+            "ticks": ticks, "steps": total, "periods": periods,
             "steady": bool(a.steady), "strouhal": st, "probe_x": probe_x,
-            "div_rms": [f.div_rms[0], f.div_rms[1]],
+            "div_rms": [before, after],
             "wmax": wmax, "smax": smax, "path_max": mlen,
             "path_ranges": [[0.0, float(a.nx - 1)], [0.0, float(a.ny - 1)], [0.0, smax]],
             "obstacle": obs,
@@ -236,6 +366,7 @@ def main():
     dat = os.path.join(ROOT, "data")
     os.makedirs(web, exist_ok=True)
     os.makedirs(dat, exist_ok=True)
+    print("  writing web/flow_data.js and data/flow_data.json...", flush=True)
     blob = json.dumps(data, separators=(",", ":"))
     js_path = os.path.join(web, "flow_data.js")
     json_path = os.path.join(dat, "flow_data.json")
@@ -248,7 +379,24 @@ def main():
           % (os.path.getsize(js_path) / 1024.0, os.path.getsize(json_path) / 1024.0))
     print("St=%.3f  freq=%.5f  probe_std=%.3f  div_rms before/after=%.2e/%.2e  |u|/u_inf=%.2f"
           % (st, freq, float(np.std(probe)) if probe else 0.0,
-             f.div_rms[0], f.div_rms[1], float(f.speed().max()) / a.u))
+             before, after, float(f.speed().max()) / a.u))
+    if a.backend == "cuda":
+        print(f"backend=cuda precision=fp32 pressure_halo={a.pressure_halo} "
+              f"pressure_tile_rows={a.cuda_pressure_tile_rows} final_step_iters={a.iters}")
+    elif a.pressure_kernel != "numpy":
+        last = f.last_projection
+        detail = (f" residual_inf={last.residual_inf:.3g} converged={last.converged}"
+                  if last.residual_inf is not None else "")
+        print(f"cpu_stages={a.cpu_stages} pressure={a.pressure_kernel} threads={last.threads} "
+              f"final_step_iters={last.iterations}{detail}")
+        if a.cpu_stages == "step":
+            halo = a.pressure_halo if a.pressure_tol is None and a.iters > 1 else 1
+            print(f"pressure_halo={halo} final_step_jacobi={last.jacobi_ms:.3f} ms")
+        if a.schedule != "dynamic":
+            profile = f.schedule_profile
+            print(f"schedule={a.schedule} workers=" + ",".join(
+                f"cpu{w['cpu']}/class{w['efficiency_class']}/{w['rows']}rows/w{w['weight']:.3f}" for w in profile
+            ))
 
 
 if __name__ == "__main__":

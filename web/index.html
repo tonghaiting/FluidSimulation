@@ -90,6 +90,9 @@
       <label>每帧物理步数（越大流得越快、越费 CPU）</label>
       <select id="spf"><option value="1" selected>1× 实时</option><option value="2">2×</option>
         <option value="4">4×</option><option value="8">8× 快速定型</option></select>
+      <label for="parallelism">CPU 并行度 <output class="v" id="parallel-value">1</output></label>
+      <input type="range" id="parallelism" min="1" max="1" step="1" value="1" aria-describedby="parallel-status">
+      <div class="hint" id="parallel-status" aria-live="polite">主线程 · Gauss–Seidel</div>
       <label>网格分辨率</label>
       <select id="grid">
         <option value="fast">流畅 128 × 76</option>
@@ -213,11 +216,14 @@
 </main>
 
 <script src="fluid-sim.js"></script>
+<script src="fluid-parallel.js"></script>
 <script src="model-import.js"></script>
 <script>
 (function () {
   'use strict';
   var FS = window.FluidSim;
+  var FP = window.FluidParallel;
+  var parallelLimit = Math.max(1, Math.floor(navigator.hardwareConcurrency || 1));
   var el = function (id) { return document.getElementById(id); };
   var cv = el('cv'), ctx = cv.getContext('2d');
   var NAME = { circle: '圆', square: '方', ellipse: '椭' };
@@ -228,7 +234,7 @@
 
   var P = {
     grid: 'mid', re: 300, uInf: 1, dt: 1, iters: 40, vcg: 0.08,
-    view: 'omega', tracers: 160, trail: 55, spf: 1, running: true,
+    view: 'omega', tracers: 160, trail: 55, spf: 1, workers: 1, running: true,
     shapes: [{ shape: 'circle', fx: 0.18, fy: 0.5, fs: 0.0625, ratio: 1, angle: 0 }],
     sel: 0, newShape: 'circle',
     model: null, modelSel: false
@@ -271,6 +277,7 @@
   var NX = 0, NY = 0, CS = 5, W = 0, H = 0;
   var f = null, tr = null, off = null, octx = null, fimg = null;
   var probe = [], steps = 0, emaMs = 0, fps = 0, wScale = 0.08, peakU = 0;
+  var workerPool = null, pending = null, manualStep = false, revision = 0, workerProblem = '';
   var probeRow = 0, probeCol = 0;
 
   function cs() { return cellShapes(); }
@@ -337,6 +344,7 @@
 
   // ------------------------------------------------------------------ 建场
   function build() {
+    revision++;
     var g = GRID[P.grid];
     NX = g.nx; NY = g.ny;
     CS = Math.max(2, Math.round(1120 / NX));
@@ -353,11 +361,13 @@
     probe = []; steps = 0; wScale = 0.08; peakU = P.uInf;
     el('size').max = Math.round(0.22 * NX);
     updateProbe();
+    syncParallelism();
     syncAll();
   }
 
   function pushParams() {
     if (!f) return;
+    revision++;
     f.dt = P.dt; f.uInf = P.uInf; f.iters = P.iters; f.eps = P.vcg;
     f.nu = P.uInf * charD() / Math.max(1, P.re);
     f.setShapes(cs(), modelCells(NX, NY));
@@ -574,31 +584,88 @@
   }
 
   // ------------------------------------------------------------------ 迭代
+  function syncParallelism() {
+    var input = el('parallelism');
+    input.max = parallelLimit;
+    input.value = P.workers;
+    var supported = FP && FP.Pool.supported && !workerProblem;
+    input.disabled = parallelLimit < 2 || !supported;
+    el('parallel-value').textContent = P.workers;
+    el('parallel-status').textContent = workerProblem || (!supported ? 'Web Worker 不可用 · 主线程' :
+      P.workers === 1 ? '主线程 · Gauss–Seidel' : Math.min(P.workers, NY) + ' Worker · Jacobi');
+  }
+
+  function recordStep(t0) {
+    tr.step();
+    emaMs = emaMs * 0.85 + (performance.now() - t0) * 0.15;
+    steps++;
+    if (steps % 4 === 0) {
+      probe.push(f.v[probeRow * NX + probeCol]);
+      if (probe.length > 240) probe.shift();
+    }
+    if (steps % 20 === 0) scanPeak();
+  }
+
+  function failStep(error) {
+    P.running = false;
+    el('play').textContent = '播放';
+    showErr(error.message || String(error));
+  }
+
+  async function runParallel(count, oneOff) {
+    var version = revision, current = f;
+    try {
+      var workers = Math.min(P.workers, NY);
+      if (!workerPool || workerPool.slots.length !== workers) {
+        if (workerPool) workerPool.close();
+        workerPool = new FP.Pool(workers);
+      }
+      for (var s = 0; s < count; s++) {
+        var t0 = performance.now();
+        var result = await workerPool.step(current);
+        if (version !== revision || current !== f) return;
+        current.acceptStep(result);
+        recordStep(t0);
+      }
+    } catch (error) {
+      if (version !== revision || current !== f) return;
+      if (error instanceof FP.WorkerFailure) {
+        if (workerPool) workerPool.close();
+        workerPool = null;
+        workerProblem = 'Worker 不可用，已回退到主线程';
+        P.workers = 1;
+        syncParallelism();
+        showNote(workerProblem);
+        if (oneOff) single();
+      } else {
+        current.reinitialize();
+        failStep(error);
+      }
+    }
+  }
+
   var last = performance.now();
   function loop(now) {
     var dtms = Math.min(100, now - last);
     last = now;
     if (dtms > 0) fps = fps * 0.9 + (1000 / dtms) * 0.1;
-    if (P.running) {
+    if (P.workers > 1) {
+      if (!pending && (P.running || manualStep)) {
+        var oneOff = manualStep;
+        var count = oneOff ? 1 : P.spf;
+        manualStep = false;
+        pending = runParallel(count, oneOff).finally(function () { pending = null; });
+      }
+    } else if (P.running) {
       for (var s = 0; s < P.spf; s++) {
         var t0 = performance.now();
         try {
           f.step();
-          tr.step();
+          recordStep(t0);
         } catch (e) {
-          P.running = false;
-          el('play').textContent = '播放';
-          showErr(e.message);
+          failStep(e);
           break;
         }
-        var dms = performance.now() - t0;
-        emaMs = emaMs * 0.85 + dms * 0.15;
-        steps++;
-        if (steps % 4 === 0) {
-          probe.push(f.v[probeRow * NX + probeCol]);
-          if (probe.length > 240) probe.shift();
-        }
-        if (steps % 20 === 0) scanPeak();
       }
     }
     draw();
@@ -831,7 +898,9 @@
   }
 
   function single() {
-    try { f.step(); tr.step(); steps++; } catch (e) { showErr(e.message); }
+    if (P.workers > 1) { manualStep = true; return; }
+    var t0 = performance.now();
+    try { f.step(); recordStep(t0); } catch (e) { showErr(e.message); }
     draw(); hud();
   }
 
@@ -923,16 +992,28 @@
   // ------------------------------------------------------------------ 控件
   el('play').onclick = function () {
     P.running = !P.running;
+    revision++;
     this.textContent = P.running ? '暂停' : '播放';
   };
   el('step1').onclick = single;
   el('clear').onclick = function () {
+    revision++;
+    manualStep = false;
     f.reinitialize();
     tr = new FS.Tracers(f, P.tracers, TRAIL_PTS);
     probe = []; steps = 0; peakU = P.uInf; wScale = 0.08;
     draw(); hud();
   };
   el('spf').onchange = function () { P.spf = +this.value; };
+  el('parallelism').oninput = function () { el('parallel-value').textContent = this.value; };
+  el('parallelism').onchange = function () {
+    revision++;
+    manualStep = false;
+    P.workers = Math.max(1, Math.min(parallelLimit, Number(this.value) || 1));
+    if (workerPool) workerPool.close();
+    workerPool = null;
+    syncParallelism();
+  };
   el('grid').onchange = function () { P.grid = this.value; P.iters = GRID[P.grid].iters; build(); syncSliders(); };
   el('newshape').onchange = function () { P.newShape = this.value; el('add').textContent = '添加' + NAME[this.value]; };
   el('add').onclick = function () {

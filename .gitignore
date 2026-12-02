@@ -1,6 +1,13 @@
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
+fluid/_fluid_cuda*.so
+# 忽略构建目录
+build/
 
 # run_sim.py 每次重算都会覆盖，且与 web/flow_data.js 内容重复
 data/
+
+# 在目前优化后的这个网格大小，这个js文件会膨胀到120MB大小，没法交github……
+web/flow_data.js

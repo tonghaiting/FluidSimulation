@@ -1,9 +1,8 @@
 /* 不可压缩 Navier-Stokes 投影法求解器（fluid/solver.py 的 JS 移植）。
  *
  * 与 Python 版同一套离散格式：半拉格朗日平流、隐式粘性、中心差分散度、
- * 出流压力 Dirichlet、固体内无滑移、限幅涡度约束。唯一区别是压力迭代用
- * 逐点 Gauss-Seidel 而不是 masked-Jacobi——JS 里逐格循环不贵，同一方程
- * 收敛得更快，所以少量迭代就能把散度残差压下去。
+ * 出流压力 Dirichlet、固体内无滑移、限幅涡度约束。
+ * 主线程单核模式用逐点 Gauss-Seidel，Worker 模式用分块 Jacobi。
  *
  * 普通脚本（非 ES module），file:// 直接打开也能用。
  */
@@ -145,9 +144,9 @@
         for (let i = 0; i < nx; i++) {
           const k = j * nx + i;
           if (solid[k]) { w[k] = 0; continue; }
-          const uL = i > 0 ? u[k - 1] : u[k], uR = i < nx - 1 ? u[k + 1] : u[k];
-          const vU = j > 0 ? v[k - nx] : v[k], vD = j < ny - 1 ? v[k + nx] : v[k];
-          w[k] = 0.5 * (vD - vU) - 0.5 * (uR - uL);   // dv/dx - du/dy
+          const vL = i > 0 ? v[k - 1] : v[k], vR = i < nx - 1 ? v[k + 1] : v[k];
+          const uU = j > 0 ? u[k - nx] : u[k], uD = j < ny - 1 ? u[k + nx] : u[k];
+          w[k] = 0.5 * (vR - vL) - 0.5 * (uD - uU);
         }
       }
       return w;
@@ -184,9 +183,8 @@
       }
     }
 
-    project() {
-      const { nx, ny, u, v, p, div, solid, iters } = this;
-      const last = nx - 1;
+    computeDivergence() {
+      const { nx, ny, u, v, div, solid } = this;
       let before = 0, cntb = 0;
       for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
@@ -198,6 +196,13 @@
           before += div[k] * div[k]; cntb++;
         }
       }
+      this.divBefore = Math.sqrt(before / Math.max(1, cntb));
+    }
+
+    project() {
+      this.computeDivergence();
+      const { nx, ny, p, div, solid, iters } = this;
+      const last = nx - 1;
       for (let it = 0; it < iters; it++) {
         for (let j = 0; j < ny; j++) {
           for (let i = 0; i < nx; i++) {
@@ -214,6 +219,12 @@
           }
         }
       }
+      this.correctPressure();
+    }
+
+    correctPressure() {
+      const { nx, ny, u, v, p, solid } = this;
+      const last = nx - 1;
       for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
           const k = j * nx + i;
@@ -238,7 +249,6 @@
           after += d * d; cnta++;
         }
       }
-      this.divBefore = Math.sqrt(before / Math.max(1, cntb));
       this.divAfter = Math.sqrt(after / Math.max(1, cnta));
     }
 
@@ -250,11 +260,47 @@
       this.confinement();
       this.applyBC();
       this.project();
+      this.finishStep();
+    }
+
+    async stepParallel(pool) {
+      this.advect();
+      const { nx, ny, u, v, p, solid, div, iters, nu, dt } = this;
+      if (nu * dt > 0) {
+        await pool.solve([u, v], [u.slice(), v.slice()], solid, nx, ny, Math.max(4, iters >> 2), nu * dt);
+      }
+      this.confinement();
+      this.applyBC();
+      this.computeDivergence();
+      await pool.solve([p], [div], solid, nx, ny, iters, null);
+      this.correctPressure();
+      this.finishStep();
+    }
+
+    copyForStep(target) {
+      if (!target || target.nx !== this.nx || target.ny !== this.ny) {
+        target = Object.create(Fluid.prototype);
+        for (const name of ['u', 'v', 'p', 'u0', 'v0', 'div', 'w']) target[name] = new Float32Array(this.u.length);
+      }
+      for (const name of ['nx', 'ny', 'dt', 'uInf', 'iters', 'eps', 'nu', 'solid', 'time']) target[name] = this[name];
+      for (const name of ['u', 'v', 'p']) target[name].set(this[name]);
+      return target;
+    }
+
+    acceptStep(result) {
+      for (const name of ['u', 'v', 'p']) this[name].set(result[name]);
+      this.time = result.time;
+      this.divBefore = result.divBefore;
+      this.divAfter = result.divAfter;
+    }
+
+    finishStep() {
       this.time += this.dt;
       for (let k = 0, n = this.nx * this.ny; k < n; k++) {
         if (isFinite(this.u[k]) && isFinite(this.v[k])) continue;
+        const time = this.time;
         this.reinitialize();
-        throw new Error('速度场在 t=' + this.time.toFixed(1) + ' 发散：调小 vcg 或 dt，或增大 iters');
+        throw new Error('速度场在 t=' + time.toFixed(1) + ' 发散：调小 vcg 或 dt，或增大 iters');
       }
     }
 

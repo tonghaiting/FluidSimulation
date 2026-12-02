@@ -283,14 +283,17 @@ class TracerSet:
         self.n[idx] = 0
         self.age[idx] = 0.0
 
-    def advance(self, record=False, tick=0):
+    def _midpoint_velocity(self):
         f = self.f
         ux = bilinear(f.u, self.x, self.y)
         uy = bilinear(f.v, self.x, self.y)
         mx = self.x + 0.5 * self.dt * ux
         my = self.y + 0.5 * self.dt * uy
-        vx = bilinear(f.u, mx, my)
-        vy = bilinear(f.v, mx, my)
+        return bilinear(f.u, mx, my), bilinear(f.v, mx, my)
+
+    def advance(self, record=False, tick=0):
+        f = self.f
+        vx, vy = self._midpoint_velocity()
         self.x += self.dt * vx
         self.y += self.dt * vy
         self.spd = np.hypot(vx, vy)
