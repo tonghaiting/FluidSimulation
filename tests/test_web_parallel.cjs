@@ -13,10 +13,14 @@ function reference(field, rhs, mask, nx, ny, iterations, a) {
         if (mask[k]) continue;
         if (a === null && x === nx - 1) { next[k] = 0; continue; }
         const adjacent = [];
-        if (x > 0 && !mask[k - 1]) adjacent.push(old[k - 1]);
-        if (x + 1 < nx && !mask[k + 1]) adjacent.push(old[k + 1]);
-        if (y > 0 && !mask[k - nx]) adjacent.push(old[k - nx]);
-        if (y + 1 < ny && !mask[k + nx]) adjacent.push(old[k + nx]);
+        function addFace(i) {
+          if (!mask[i]) adjacent.push(old[i]);
+          else if (a !== null) adjacent.push(0);
+        }
+        if (x > 0) addFace(k - 1);
+        if (x + 1 < nx) addFace(k + 1);
+        if (y > 0) addFace(k - nx);
+        if (y + 1 < ny) addFace(k + nx);
         const n = adjacent.length, sum = adjacent.reduce((total, item) => total + item, 0);
         next[k] = a === null ? (n ? (sum - rhs[k]) / n : 0) : (rhs[k] + a * sum) / (1 + a * n);
       }

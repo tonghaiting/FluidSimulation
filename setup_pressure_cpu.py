@@ -11,6 +11,8 @@ setup(
     name='fluid-pressure-cpu',
     ext_modules=[Pybind11Extension('fluid._pressure_cpu', ['kernels/pressure_cpu.cpp'],
                                   depends=['kernels/velocity_kernels.h', 'kernels/parallel_step.h',
+                                           'kernels/pressure_multigrid.h', 'kernels/multigrid_step.h',
+                                           'kernels/multigrid_geometry.h',
                                            'kernels/scheduling.h', 'kernels/tracer_recorder.h'],
                                   cxx_std=17, extra_compile_args=flags,
                                   extra_link_args=[] if sys.platform == 'win32' else ['-fopenmp'])],

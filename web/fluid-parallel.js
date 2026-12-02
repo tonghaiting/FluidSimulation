@@ -9,15 +9,18 @@
     let dst = src.map(field => new Float32Array(field.length));
     const rows = last - first;
     const neighbors = new Uint8Array(rows * nx);
+    const solid = 128, outlet = 129;
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < nx; x++) {
         const k = y * nx + x;
-        if (mask[k]) { neighbors[k] = 16; continue; }
-        if (pressure && x === nx - 1) { neighbors[k] = 32; continue; }
-        neighbors[k] = (x > 0 && !mask[k - 1] ? 1 : 0)
-          | (x + 1 < nx && !mask[k + 1] ? 2 : 0)
-          | (y > 0 && !mask[k - nx] ? 4 : 0)
-          | (y + 1 < rows && !mask[k + nx] ? 8 : 0);
+        if (mask[k]) { neighbors[k] = solid; continue; }
+        if (pressure && x === nx - 1) { neighbors[k] = outlet; continue; }
+        const left = x > 0, right = x + 1 < nx, top = y > 0, bottom = y + 1 < rows;
+        const open = (left && !mask[k - 1] ? 1 : 0) | (right && !mask[k + 1] ? 2 : 0)
+          | (top && !mask[k - nx] ? 4 : 0) | (bottom && !mask[k + nx] ? 8 : 0);
+        // Velocity counts in-domain solid faces with value zero.
+        const domainDegree = +left + +right + +top + +bottom;
+        neighbors[k] = pressure ? open : open | (domainDegree << 4);
       }
     }
     const degree = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
@@ -29,11 +32,11 @@
         const old = src[field], next = dst[field], fixed = rhs[field];
         for (let k = from; k < until; k++) {
           const edges = neighbors[k];
-          if (edges === 16) { next[k] = old[k]; continue; }
-          if (edges === 32) { next[k] = 0; continue; }
+          if (edges === solid) { next[k] = old[k]; continue; }
+          if (edges === outlet) { next[k] = 0; continue; }
           const sum = (edges & 1 ? old[k - 1] : 0) + (edges & 2 ? old[k + 1] : 0)
             + (edges & 4 ? old[k - nx] : 0) + (edges & 8 ? old[k + nx] : 0);
-          const n = degree[edges];
+          const n = pressure ? degree[edges] : edges >> 4;
           next[k] = pressure ? (n ? (sum - fixed[k]) / n : 0) : (fixed[k] + a * sum) / (1 + a * n);
         }
       }

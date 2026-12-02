@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -61,7 +62,7 @@ struct ProjectionStats {
     double div_before;
     double div_after;
     int threads = 1;
-    double jacobi_ms = 0.0;
+    double pressure_ms = 0.0;
 };
 
 struct alignas(64) TileStats {
@@ -170,9 +171,16 @@ struct Window {
     }
 };
 
+}  // namespace
+
+#include "pressure_multigrid.h"
+
+namespace {
+
 class FluidStepper {
 public:
-    explicit FluidStepper(const Mask& mask) {
+    explicit FluidStepper(const Mask& mask, int multigrid_cycles = 0) : mg_cycles_(multigrid_cycles) {
+        if (mg_cycles_ < 0 || mg_cycles_ > 60) throw py::value_error("mg_cycles must be between 0 and 60");
         if (mask.ndim() != 2 || mask.shape(0) < 2 || mask.shape(1) < 2 ||
             mask.shape(0) > std::numeric_limits<int>::max() - 8 ||
             mask.shape(1) > std::numeric_limits<int>::max() - 8) {
@@ -196,6 +204,7 @@ public:
         for (int y = 1; y + 2 < height_; y += 2) {
             pair_spans_[y] = spans(width_, [&](int x) { return regular(y, x) && regular(y + 1, x); });
         }
+        if (mg_cycles_) multigrid_ = std::make_unique<PressureMultigrid>(width_, height_, solid_);
     }
 
     ProjectionStats project(Field u, Field v, Field p, int max_iterations,
@@ -259,6 +268,9 @@ private:
     std::vector<std::vector<double>> pressure_tiles_;
     WorkSchedule schedule_;
     std::vector<std::vector<Span>> row_spans_, pair_spans_;
+    const int mg_cycles_;
+    std::unique_ptr<PressureMultigrid> multigrid_;
+    std::vector<double> mg_peaks_;
 
     std::size_t row(int y) const { return static_cast<std::size_t>(y) * width_; }
 
@@ -274,24 +286,16 @@ private:
                 source + row(std::min(y + 1, height_ - 1) - origin)};
     }
 
+    template <bool SolidDirichlet = false>
     Neighbors neighbors(Rows field, int y, int x) const {
         const auto i = row(y) + x;
         const double old = field.mid[x];
-        return {x > 0 && !solid_[i - 1] ? field.mid[x - 1] : old,
-                x + 1 < width_ && !solid_[i + 1] ? field.mid[x + 1] : old,
-                y > 0 && !solid_[i - width_] ? field.top[x] : old,
-                y + 1 < height_ && !solid_[i + width_] ? field.bottom[x] : old};
-    }
-
-    // 粘性步的固壁邻点取 Dirichlet 0（无滑移），与 solver.py 的 _neighbors(wall=0) 一致；
-    // 压力仍用上面的 Neumann 版本（∂p/∂n = 0）。
-    Neighbors wall_neighbors(Rows field, int y, int x) const {
-        const auto i = row(y) + x;
-        const double old = field.mid[x];
-        return {x == 0 ? old : (solid_[i - 1] ? 0.0 : field.mid[x - 1]),
-                x + 1 == width_ ? old : (solid_[i + 1] ? 0.0 : field.mid[x + 1]),
-                y == 0 ? old : (solid_[i - width_] ? 0.0 : field.top[x]),
-                y + 1 == height_ ? old : (solid_[i + width_] ? 0.0 : field.bottom[x])};
+        // The outer domain uses Neumann. Diffusion uses zero velocity on solid faces.
+        const double wall = SolidDirichlet ? 0.0 : old;
+        return {x == 0 ? old : (solid_[i - 1] ? wall : field.mid[x - 1]),
+                x == width_ - 1 ? old : (solid_[i + 1] ? wall : field.mid[x + 1]),
+                y == 0 ? old : (solid_[i - width_] ? wall : field.top[x]),
+                y == height_ - 1 ? old : (solid_[i + width_] ? wall : field.bottom[x])};
     }
 
     void check_field(const Field& field, const char* name) const {
@@ -560,9 +564,25 @@ private:
     template <Kernel Mode>
     ProjectionStats dispatch(double* u, double* v, double* p, int limit,
                              std::optional<double> tolerance, double omega) {
+        if (multigrid_) {
+            const auto before = divergence_sum<Mode, true>(u, v, 0, height_);
+            prepare_multigrid(1, 16);
+            const auto start = std::chrono::steady_clock::now();
+            const auto [cycles, residual] = multigrid_pressure<Mode>(p, tolerance, 0, 1, 16, {0, 1, 1});
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            subtract_gradient<Mode>(u, v, p, 0, height_);
+            return {cycles, residual, tolerance ? std::optional<bool>(*residual <= *tolerance) : std::nullopt,
+                    rms_divergence(before), rms_divergence(divergence_sum<Mode, false>(u, v, 0, height_)), 1, ms};
+        }
         if (tolerance) return solve<Mode, true>(u, v, p, limit, *tolerance, omega);
         return solve<Mode, false>(u, v, p, limit, 0.0, omega);
     }
+
+    void prepare_multigrid(int threads, int tile_rows);
+    template <Kernel Mode> std::pair<int, std::optional<double>> multigrid_pressure(
+        double* pressure, std::optional<double> tolerance, int worker, int threads, int tile_rows,
+        PressureMultigrid::Partition partition);
+    template <bool Vector> void restrict_pressure(const double* p, int first, int last);
 
     void clear_solid(Velocity velocity) const;
     void copy_velocity(Velocity source, Velocity dest) const;
@@ -605,6 +625,7 @@ private:
 }  // namespace
 
 #include "velocity_kernels.h"
+#include "multigrid_step.h"
 #include "parallel_step.h"
 
 PYBIND11_MODULE(_pressure_cpu, m) {
@@ -623,9 +644,10 @@ PYBIND11_MODULE(_pressure_cpu, m) {
         .def_readonly("div_before", &ProjectionStats::div_before)
         .def_readonly("div_after", &ProjectionStats::div_after)
         .def_readonly("threads", &ProjectionStats::threads)
-        .def_readonly("jacobi_ms", &ProjectionStats::jacobi_ms);
+        .def_readonly("pressure_ms", &ProjectionStats::pressure_ms)
+        .def_readonly("jacobi_ms", &ProjectionStats::pressure_ms);
     py::class_<FluidStepper>(m, "FluidStepper")
-        .def(py::init<const Mask&>(), py::arg("solid").noconvert())
+        .def(py::init<const Mask&, int>(), py::arg("solid").noconvert(), py::arg("mg_cycles") = 0)
         .def("project", &FluidStepper::project,
              py::arg("u").noconvert(), py::arg("v").noconvert(), py::arg("p").noconvert(),
              py::arg("max_iterations") = 60, py::arg("tolerance") = py::none(),

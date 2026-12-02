@@ -12,7 +12,9 @@ else:
 
 class CudaFluid:
     def __init__(self, nx, ny, solid=None, u_inf=1.0, dt=0.5, nu=0.05,
-                 iters=30, vorticity_gain=1.0, omega=1.0, pressure_halo=3, pressure_tile_rows=8):
+                 iters=30, vorticity_gain=1.0, omega=1.0, pressure_halo=3, pressure_tile_rows=8,
+                 mg_cycles=0, diffusion_halo=5, diffusion_tile_rows=24, diffusion_chebyshev=0,
+                 pressure_chebyshev_min=0., diffusion_soa=False, diffusion_cluster=False, tf32='off'):
         self._nx, self._ny = int(nx), int(ny)
         self._u_inf, self._dt = float(u_inf), float(dt)
         self.time = 0.0
@@ -22,8 +24,10 @@ class CudaFluid:
         if self.solid.shape != shape:
             raise ValueError('solid dimensions must match the simulation grid')
         self.solid.flags.writeable = False
-        self._stepper = CudaStepper(self.solid, self.dt, self.u_inf, nu, vorticity_gain,
-                                    iters, omega, pressure_halo, pressure_tile_rows)
+        self._stepper = CudaStepper(self.solid, self.dt, self.u_inf, nu, vorticity_gain, iters, omega,
+                                    pressure_halo, pressure_tile_rows, mg_cycles,
+                                    diffusion_halo, diffusion_tile_rows, diffusion_chebyshev,
+                                    pressure_chebyshev_min, diffusion_soa, diffusion_cluster, tf32)
 
     @property
     def nx(self):

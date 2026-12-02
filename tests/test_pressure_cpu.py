@@ -74,6 +74,42 @@ class TestPressureCpu(unittest.TestCase):
                     np.testing.assert_allclose(u, reference.u, rtol=1e-13, atol=1e-14)
                     np.testing.assert_allclose(v, reference.v, rtol=1e-13, atol=1e-14)
 
+    def test_multigrid_solves_the_same_poisson_problem(self):
+        width, height = 38, 31
+        mask = make_solid(width, height, 'circle', 11, 15, 5)
+        mask[3:8, -1] = True
+        original = self.make_case(width, height, mask, 60)
+        y, x = np.indices(mask.shape)
+        original.u = 0.04 * x + 0.02 * np.sin(0.3 * y)
+        original.v = 0.05 * np.sin(0.2 * y)
+        original.u[mask] = original.v[mask] = 0
+        u_pad, v_pad = original._pad(original.u), original._pad(original.v)
+        rhs = 0.5 * (u_pad[1:-1, 2:] - u_pad[1:-1, :-2]) + 0.5 * (v_pad[2:, 1:-1] - v_pad[:-2, 1:-1])
+        inputs = original.u, original.v, original.p
+        baseline = FluidStepper(mask).project(*(field.copy() for field in inputs), tolerance=0)
+        u, v, p = (field.copy() for field in inputs)
+        stats = FluidStepper(mask, mg_cycles=60).project(u, v, p, tolerance=1e-8)
+        self.assertTrue(stats.converged)
+        self.assertLess(stats.iterations, 60)
+        self.assertLess(stats.residual_inf, baseline.residual_inf)
+        self.assertAlmostEqual(stats.residual_inf, poisson_residual(original, p, rhs), places=13)
+        np.testing.assert_array_equal(p[:, -1], 0)
+        np.testing.assert_array_equal(p[:, :-1][mask[:, :-1]], original.p[:, :-1][mask[:, :-1]])
+
+    def test_multigrid_serial_and_parallel_step_agree(self):
+        width, height = 387, 241
+        mask = make_solid(width, height, 'circle', 60, 120, 15)
+        mask[10:20, -1] = True
+        args = dict(solid=mask, iters=9, pressure_tol=0.0, mg_cycles=4, vorticity_gain=0.0)
+        serial = CpuStepFluid(width, height, **args)
+        threaded = CpuStepFluid(width, height, **args, threads=4, tile_rows=13)
+        for _ in range(2):
+            serial.step()
+            threaded.step()
+        self.assertEqual(threaded.last_projection.iterations, 4)
+        for name in ('u', 'v', 'p', 'div_rms'):
+            np.testing.assert_allclose(getattr(threaded, name), getattr(serial, name), rtol=1e-13, atol=1e-14)
+
     def test_api_rejects_copies_or_aliasing(self):
         projector = PressureProjector(np.zeros((8, 8), dtype=bool))
         u = np.zeros((8, 8))

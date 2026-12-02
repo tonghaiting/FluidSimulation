@@ -61,8 +61,10 @@ ProjectionStats FluidStepper::run_parallel_step(Velocity velocity, double* press
     const bool pinned = mode != Schedule::dynamic;
     const bool static_rows = mode == Schedule::equal_static || mode == Schedule::weighted;
     const int depth = Track ? 1 : std::min(limit, pressure_halo);
-    const auto blocked_tile = pressure_tile_for<Mode>(depth);
-    if (blocked_tile) {
+    const auto blocked_tile = multigrid_ ? nullptr : pressure_tile_for<Mode>(depth);
+    if (multigrid_) {
+        prepare_multigrid(threads, tile_rows);
+    } else if (blocked_tile) {
         const int core_rows = std::min(tile_rows, height_);
         const int local_rows = core_rows + std::min(height_ - core_rows, 2 * (depth - 1));
         pressure_tiles_.resize(threads);
@@ -221,7 +223,23 @@ ProjectionStats FluidStepper::run_parallel_step(Velocity velocity, double* press
             std::chrono::steady_clock::time_point start;
             if (worker == 0) start = std::chrono::steady_clock::now();
             const double* final_pressure;
-            if (blocked_tile) {
+            if (multigrid_) {
+                std::optional<double> tolerance;
+                if constexpr (Track) tolerance = tol;
+                const int workers = omp_get_num_threads();
+                PressureMultigrid::Partition partition{worker, worker + 1, workers};
+                if (static_rows) {
+                    const auto [first, last] = bounds(worker);
+                    partition = {first, last, height_};
+                }
+                const auto [cycles, measured] = multigrid_pressure<Mode>(
+                    pressure, tolerance, worker, workers, tile_rows, partition);
+                if (worker == 0) {
+                    completed = cycles;
+                    residual = measured;
+                }
+                final_pressure = pressure;
+            } else if (blocked_tile) {
                 auto* source = pressure;
                 auto* dest = scratch_.data();
                 auto& local = pressure_tiles_[worker];
@@ -268,7 +286,7 @@ ProjectionStats FluidStepper::run_parallel_step(Velocity velocity, double* press
             tiles([&](int tile) {
                 const auto [first, last] = bounds(tile);
                 if constexpr (Track) {
-                    if (!residual) tile_stats_[tile].residual = final_residual(final_pressure, first, last);
+                    if (!multigrid_ && !residual) tile_stats_[tile].residual = final_residual(final_pressure, first, last);
                 }
                 if (final_pressure != pressure) {
                     const auto offset = row(first);

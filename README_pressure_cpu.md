@@ -13,6 +13,7 @@ python fluid/run_sim.py --cpu-stages step --pressure-kernel avx2 --threads 16 --
 python fluid/run_sim.py --cpu-stages diffusion
 python fluid/run_sim.py --pressure-kernel rolling
 python fluid/run_sim.py --cpu-stages step --pressure-tol 0.01
+python fluid/run_sim.py --cpu-stages step --pressure-kernel rolling --threads 12 --schedule weighted --tile-rows 16 --mg-cycles 3
 python -m unittest discover -s tests -v
 python tools/bench_pressure_cpu.py --steps 140
 python tools/bench_pressure_cpu.py --full-step --grid 224 132 --grid 448 264 --steps 140
@@ -53,6 +54,12 @@ print(stats.iterations, stats.residual_inf, stats.converged, stats.div_after)
 完整 C++ 路径支持 `--threads` 和 `--tile-rows`，Python `FluidStepper.step()` 对应参数为 `threads`、`tile_rows`。线程在一个物理步里复用同一组 OpenMP worker。默认动态调度用 `schedule(dynamic, 1)` 领取覆盖网格全宽的行块。粘性扩散每轮同步一次。`ProjectionStats.threads` 为 OpenMP 实际启用的线程数。
 
 固定轮数的压力 Jacobi 支持 `--pressure-halo 1–12`，在 Python 中对应 `pressure_halo`。设深度为 H，每个 tile 从旧全局压力读取核心行和上下各 H 行依赖，在线程私有缓冲中连续推进 H 轮，每轮从上、下边各收窄一行，最后只把核心行写回另一个全局缓冲。全队每批同步一次。尾批只计算剩余轮数。静态和加权调度会把线程分到的行段再切成对应大小的 tile。默认深度 1 保留逐轮同步，启用 `--pressure-tol` 时也逐轮同步和归约残差，以保持原有提前退出语义。`ProjectionStats.jacobi_ms` 记录压力迭代及其同步的耗时。
+
+### 多重网格压力求解
+
+`--mg-cycles N` 在 CPU C++ 后端启用 FP64 几何多重网格，最多运行 N 个 V-cycle。也可以在 Python 构造 `CpuStepFluid(..., mg_cycles=N)` 或 `FluidStepper(solid, mg_cycles=N)`。细层沿用原有五点压力算子、固体闭合面和右侧零压出口。粗层按开口面和格心距离组装，使用残差求和限制、双线性校正和最粗层直接求解。
+
+每层复用工作区。细层分块融合插值和两轮后平滑，常规区域使用 AVX2，较小粗层交给同一 OpenMP 团队中的一个线程。`--omega` 控制 Jacobi 求解，多重网格平滑使用固定权重 2/3。`--iters` 在多重网格模式下仍决定扩散轮数。`--pressure-tol` 在每个 V-cycle 结束后检查原五点算子的残差。`ProjectionStats.iterations` 返回实际 V-cycle 数，`ProjectionStats.pressure_ms` 返回压力求解用时。
 
 ```powershell
 python tools/bench_cpu_grid.py 1456 --kernel avx2 --threads 16 --schedule pinned-dynamic --tile-rows 16 --pressure-halo 1 --pressure-halo 2 --pressure-halo 3

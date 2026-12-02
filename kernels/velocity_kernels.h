@@ -113,8 +113,8 @@ SCALAR_LOOP void FluidStepper::diffusion_sweep(Velocity old, Velocity rhs, Veloc
                         u_next[x] = v_next[x] = 0.0;
                         continue;
                     }
-                    u_next[x] = (u_rhs[x] + a * wall_neighbors(u, y, x).sum()) * inverse;
-                    v_next[x] = (v_rhs[x] + a * wall_neighbors(v, y, x).sum()) * inverse;
+                    u_next[x] = (u_rhs[x] + a * neighbors<true>(u, y, x).sum()) * inverse;
+                    v_next[x] = (v_rhs[x] + a * neighbors<true>(v, y, x).sum()) * inverse;
                 }
             }
         }

@@ -17,17 +17,23 @@ FluidStepper = _pressure_cpu.FluidStepper
 
 
 class CpuPressureFluid(Fluid):
-    def __init__(self, *args, pressure_kernel='rolling', pressure_tol=None, **kwargs):
+    def __init__(self, *args, pressure_kernel='rolling', pressure_tol=None, mg_cycles=0, **kwargs):
         super().__init__(*args, **kwargs)
         self.pressure_kernel = pressure_kernel
         self.pressure_tol = pressure_tol
+        self._mg_cycles = mg_cycles
         self._kernel_mask = np.ascontiguousarray(self.solid, dtype=bool).copy()
-        self._kernels = FluidStepper(self._kernel_mask)
+        self._kernels = self._make_kernels()
+
+    def _make_kernels(self):
+        if self._mg_cycles:
+            return FluidStepper(self._kernel_mask, self._mg_cycles)
+        return FluidStepper(self._kernel_mask)
 
     def _sync_workspace(self):
         if not np.array_equal(self.solid, self._kernel_mask):
             self._kernel_mask = np.ascontiguousarray(self.solid, dtype=bool).copy()
-            self._kernels = FluidStepper(self._kernel_mask)
+            self._kernels = self._make_kernels()
 
     def _project(self):
         self._sync_workspace()
